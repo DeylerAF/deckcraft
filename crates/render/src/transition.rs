@@ -34,9 +34,56 @@ impl SlideParts {
 /// slide (`None`: black, as when the show starts); `parts` the slides' backgrounds and contents
 /// (without them, a background draws its whole slide and content draws nothing).
 pub fn composite_transition(old: Option<&Image>, new: &Image, parts: Option<&SlideParts>, layers: &[Layer]) -> Image {
-    let (w, h) = (new.width, new.height);
-    let n = (w as usize).saturating_mul(h as usize);
-    let mut out = Image { width: w, height: h, pixels: [0u8, 0, 0, 255].repeat(n) };
+    composite_transition_with(old, new, parts, layers, (new.width, new.height), 0)
+}
+
+/// [`composite_transition`] into a picture of `size`, shared among `threads` threads (0 or 1: this
+/// one), each with a band of it: a full-screen show that has no GPU draws its frames in time this way.
+pub fn composite_transition_with(
+    old: Option<&Image>,
+    new: &Image,
+    parts: Option<&SlideParts>,
+    layers: &[Layer],
+    (w, h): (u32, u32),
+    threads: u16,
+) -> Image {
+    let mut out = Image { width: w, height: h, pixels: [0u8, 0, 0, 255].repeat((w as usize).saturating_mul(h as usize)) };
+    if out.pixels.is_empty() {
+        return out;
+    }
+    let drawn = textures(old, new, parts, layers);
+    let rows = (h as usize).div_ceil(usize::from(threads.max(1)));
+    let pixels = out.pixels.as_chunks_mut::<4>().0;
+    if rows >= h as usize {
+        draw_band(&mut Band { pixels, top: 0, width: w, height: h }, &drawn);
+        return out;
+    }
+    std::thread::scope(|scope| {
+        for (n, pixels) in pixels.chunks_mut(rows.saturating_mul(w as usize)).enumerate() {
+            let drawn = &drawn;
+            scope.spawn(move || draw_band(&mut Band { pixels, top: n * rows, width: w, height: h }, drawn));
+        }
+    });
+    out
+}
+
+/// Some rows of the picture being drawn: `width` by `height` is the whole of it, `top` the first row held here.
+struct Band<'a> {
+    pixels: &'a mut [[u8; 4]],
+    top: usize,
+    width: u32,
+    height: u32,
+}
+
+fn draw_band(band: &mut Band, drawn: &[(&Layer, Tex)]) {
+    for (layer, tex) in drawn {
+        draw_layer(band, layer, tex);
+    }
+}
+
+/// The layers that can be drawn, each with what it shows.
+fn textures<'a>(old: Option<&'a Image>, new: &'a Image, parts: Option<&'a SlideParts>, layers: &'a [Layer]) -> Vec<(&'a Layer, Tex<'a>)> {
+    let mut out = Vec::with_capacity(layers.len());
     for l in layers {
         let src = match (l.source.is_part(), parts) {
             (true, None) => match l.source.whole() {
@@ -46,22 +93,37 @@ pub fn composite_transition(old: Option<&Image>, new: &Image, parts: Option<&Sli
             _ => l.source,
         };
         let tex = match (src, parts) {
-            (Source::Old, _) => old.map(Tex::Image).unwrap_or(Tex::Solid([0.0, 0.0, 0.0])),
-            (Source::New, _) => Tex::Image(new),
-            (Source::Black, _) => Tex::Solid([0.0, 0.0, 0.0]),
-            (Source::White, _) => Tex::Solid([255.0, 255.0, 255.0]),
-            (Source::OldBack, Some(p)) => p.old_back.as_ref().map(Tex::Image).unwrap_or(Tex::Solid([0.0, 0.0, 0.0])),
-            (Source::NewBack, Some(p)) => Tex::Image(&p.new_back),
+            (Source::Old, _) => old.map_or(Tex::Solid(BLACK), Tex::of),
+            (Source::New, _) => Tex::of(new),
+            (Source::Black, _) => Tex::Solid(BLACK),
+            (Source::White, _) => Tex::Solid(u32::MAX),
+            (Source::OldBack, Some(p)) => p.old_back.as_ref().map_or(Tex::Solid(BLACK), Tex::of),
+            (Source::NewBack, Some(p)) => Tex::of(&p.new_back),
             (Source::OldContent, Some(p)) => match &p.old_content {
-                Some(i) => Tex::Image(i),
+                Some(i) => Tex::of(i),
                 None => continue,
             },
-            (Source::NewContent, Some(p)) => Tex::Image(&p.new_content),
+            (Source::NewContent, Some(p)) => Tex::of(&p.new_content),
             (_, None) => continue,
         };
-        draw_layer(&mut out, l, &tex);
+        out.push((l, tex));
     }
     out
+}
+
+/// The frame of a Morph from slide `from` to slide `to` at progress `t` (0..1): shapes of one that
+/// are in the other move there. `hidden` says which shapes of `to` are not there yet when it
+/// appears (an entrance animation brings them in). `None` when there is no such slide.
+pub fn render_morph(pres: &Presentation, (from, to): (usize, usize), t: f64, hidden: &dyn Fn(ShapeId) -> bool, opts: &RenderOpts) -> Option<Image> {
+    let (a, b) = (pres.slides.get(from)?, pres.slides.get(to)?);
+    let m = deckcraft_anim::morph_frame(pres, a, b, if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 }, hidden);
+    let f = |id: ShapeId| ShapeState { opacity: m.opacity_of(id), ..Default::default() };
+    let o = RenderOpts { state: Some(&f), ..copy_opts(opts) };
+    let text: Vec<crate::TextMorph> =
+        m.text.iter().map(|x| crate::TextMorph { old: x.old, new: x.new, from: x.from, to: x.to, chars: x.chars, t: m.mix }).collect();
+    let paths: Vec<crate::PathMorph> =
+        m.paths.iter().map(|x| crate::PathMorph { id: x.id, from: x.from.clone(), from_box: x.from_box, to_box: x.to_box, t: m.mix }).collect();
+    Some(render_blend(pres, (from, to), m.mix, &m.shapes, &text, &paths, &o))
 }
 
 /// The frame of slide `index`'s transition at progress `t` (0..1): the previous slide (black for
@@ -72,23 +134,11 @@ pub fn render_transition(pres: &Presentation, index: usize, t: f64, opts: &Rende
     let (kind, option) = slide.transition.as_ref().map(|tr| (tr.kind.as_str(), tr.option.as_str())).unwrap_or(("none", ""));
     let prev = index.checked_sub(1).filter(|i| pres.slides.get(*i).is_some());
     if kind == "morph"
+        && !(t.is_finite() && t >= 1.0)
         && let Some(from) = prev
-        && let Some(a) = pres.slides.get(from)
+        && let Some(frame) = render_morph(pres, (from, index), t, &|_| false, opts)
     {
-        let tt = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
-        if tt < 1.0 {
-            let m = deckcraft_anim::morph_frame(pres, a, slide, tt, &|_| false);
-            let f = |id: ShapeId| ShapeState { opacity: m.opacity_of(id), ..Default::default() };
-            let o = RenderOpts { state: Some(&f), ..copy_opts(opts) };
-            let text: Vec<crate::TextMorph> =
-                m.text.iter().map(|x| crate::TextMorph { old: x.old, new: x.new, from: x.from, to: x.to, chars: x.chars, t: m.mix }).collect();
-            let paths: Vec<crate::PathMorph> = m
-                .paths
-                .iter()
-                .map(|x| crate::PathMorph { id: x.id, from: x.from.clone(), from_box: x.from_box, to_box: x.to_box, t: m.mix })
-                .collect();
-            return render_blend(pres, (from, index), m.mix, &m.shapes, &text, &paths, &o);
-        }
+        return frame;
     }
     let new = render_slide(pres, index, opts);
     let old = prev.map(|i| render_slide(pres, i, opts));
@@ -118,48 +168,155 @@ fn copy_opts<'a>(o: &RenderOpts<'a>) -> RenderOpts<'a> {
     }
 }
 
+/// What a layer shows. Colours are premultiplied, a byte a channel, red in the lowest.
 enum Tex<'a> {
-    Image(&'a Image),
-    /// Straight RGB, opaque.
-    Solid([f32; 3]),
+    Image { pixels: &'a [[u8; 4]], width: usize, height: usize },
+    Solid(u32),
 }
 
-impl Tex<'_> {
-    /// Premultiplied RGBA (0..255) at texture coordinate (u, v), bilinear, clamped to the edge.
-    fn sample(&self, u: f64, v: f64) -> [f32; 4] {
-        match self {
-            Tex::Solid(c) => [c[0], c[1], c[2], 255.0],
-            Tex::Image(img) => {
-                let (w, h) = (img.width as usize, img.height as usize);
-                if w == 0 || h == 0 {
-                    return [0.0; 4];
-                }
-                let x = (u * w as f64 - 0.5).clamp(0.0, (w - 1) as f64);
-                let y = (v * h as f64 - 0.5).clamp(0.0, (h - 1) as f64);
-                let (x0, y0) = (x.floor() as usize, y.floor() as usize);
-                let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
-                let (fx, fy) = ((x - x0 as f64) as f32, (y - y0 as f64) as f32);
-                let px = |xx: usize, yy: usize| -> [f32; 4] {
-                    let i = (yy * w + xx) * 4;
-                    match img.pixels.get(i..i + 4) {
-                        Some(p) => [p[0] as f32, p[1] as f32, p[2] as f32, p[3] as f32],
-                        None => [0.0; 4],
-                    }
-                };
-                let (a, b, c, d) = (px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1));
-                let mut o = [0.0f32; 4];
-                for k in 0..4 {
-                    let top = a[k] + (b[k] - a[k]) * fx;
-                    let bot = c[k] + (d[k] - c[k]) * fx;
-                    o[k] = top + (bot - top) * fy;
-                }
-                o
-            }
+const BLACK: u32 = 0xFF00_0000;
+
+impl<'a> Tex<'a> {
+    fn of(image: &'a Image) -> Tex<'a> {
+        let (width, height) = (image.width as usize, image.height as usize);
+        match image.pixels.as_chunks::<4>().0 {
+            pixels if width > 0 && height > 0 && pixels.len() >= width.saturating_mul(height) => Tex::Image { pixels, width, height },
+            _ => Tex::Solid(0),
         }
     }
 }
 
-fn draw_layer(out: &mut Image, l: &Layer, tex: &Tex) {
+/// Two of the four channels, with room above each to multiply them by 256.
+const PAIR: u32 = 0x00FF_00FF;
+
+/// `a` and `b` mixed, `f` of 256 parts of `b`.
+#[inline(always)]
+fn mix(a: u32, b: u32, f: u32) -> u32 {
+    let g = 256 - f;
+    let low = (((a & PAIR) * g + (b & PAIR) * f + 0x0080_0080) >> 8) & PAIR;
+    let high = (((a >> 8) & PAIR) * g + ((b >> 8) & PAIR) * f + 0x0080_0080) & !PAIR;
+    low | high
+}
+
+/// `over` laid on `under`. What is left of `under` is rounded down, so no channel overflows.
+#[inline(always)]
+fn lay(under: u32, over: u32) -> u32 {
+    let left = 255 - (over >> 24);
+    let left = left + (left >> 7);
+    let low = (((under & PAIR) * left) >> 8) & PAIR;
+    let high = (((under >> 8) & PAIR) * left) & !PAIR;
+    over + (low | high)
+}
+
+#[inline(always)]
+fn put(d: &mut [u8; 4], color: u32, alpha: u32) {
+    *d = lay(u32::from_le_bytes(*d), mix(0, color, alpha)).to_le_bytes();
+}
+
+/// 1 in the fixed point the texture coordinates and the opacity of a span are followed in.
+const ONE: i64 = 1 << 32;
+
+fn fixed(v: f64) -> i64 {
+    (v * ONE as f64).round() as i64
+}
+
+/// Some pixels of a row of a triangle: the texel at the first of them (counted from the middle of the first texel, half
+/// a step of the 1/256 it is rounded to added), its opacity, and what each pixel adds.
+struct Span {
+    u: i64,
+    v: i64,
+    alpha: i64,
+    du: i64,
+    dv: i64,
+    dalpha: i64,
+}
+
+impl Span {
+    fn alpha(a: i64) -> u32 {
+        ((a.clamp(0, ONE) + (1 << 23)) >> 24) as u32
+    }
+
+    fn draw(&self, out: &mut [[u8; 4]], tex: &Tex) {
+        let steady = self.dalpha == 0;
+        let alpha = Span::alpha(self.alpha);
+        if steady && alpha == 0 {
+            return;
+        }
+        match tex {
+            Tex::Solid(color) => {
+                let mut a = self.alpha;
+                for d in out {
+                    put(d, *color, if steady { alpha } else { Span::alpha(a) });
+                    a = a.wrapping_add(self.dalpha);
+                }
+            }
+            Tex::Image { pixels, width, height } => {
+                if !(steady && self.draw_moved(out, pixels, *width, *height, alpha)) {
+                    self.draw_any(out, pixels, *width, *height);
+                }
+            }
+        }
+    }
+
+    /// A picture that is only moved, neither sized nor turned, inside its edges: rows of it, copied or mixed with their
+    /// neighbours by the same parts all along. False when the span is not that.
+    fn draw_moved(&self, out: &mut [[u8; 4]], pixels: &[[u8; 4]], width: usize, height: usize, alpha: u32) -> bool {
+        // a thousandth of a texel over the whole span is not a difference
+        let near = ONE / 1000 / out.len().max(1) as i64;
+        if self.dv.abs() > near || (self.du - ONE).abs() > near || self.u < 0 || self.v < 0 {
+            return false;
+        }
+        let (x, fx) = ((self.u >> 32) as usize, (self.u >> 24) as u32 & 255);
+        let (y, fy) = ((self.v >> 32) as usize, (self.v >> 24) as u32 & 255);
+        let n = out.len();
+        if x + n + usize::from(fx > 0) > width || y + usize::from(fy > 0) >= height {
+            return false;
+        }
+        let row = |y: usize, x: usize| pixels.get(y * width + x..y * width + x + n);
+        let color = |p: &[u8; 4]| u32::from_le_bytes(*p);
+        let Some(first) = row(y, x) else { return false };
+        match (fx, fy) {
+            (0, 0) if alpha == 256 && first.iter().all(|p| p[3] == 255) => out.copy_from_slice(first),
+            (0, 0) => out.iter_mut().zip(first).for_each(|(d, a)| put(d, color(a), alpha)),
+            (f, 0) | (0, f) => {
+                let Some(second) = (if fy == 0 { row(y, x + 1) } else { row(y + 1, x) }) else { return false };
+                for ((d, a), b) in out.iter_mut().zip(first).zip(second) {
+                    put(d, mix(color(a), color(b), f), alpha);
+                }
+            }
+            _ => {
+                let (Some(b), Some(c), Some(e)) = (row(y, x + 1), row(y + 1, x), row(y + 1, x + 1)) else { return false };
+                for ((((d, a), b), c), e) in out.iter_mut().zip(first).zip(b).zip(c).zip(e) {
+                    put(d, mix(mix(color(a), color(b), fx), mix(color(c), color(e), fx), fy), alpha);
+                }
+            }
+        }
+        true
+    }
+
+    fn draw_any(&self, out: &mut [[u8; 4]], pixels: &[[u8; 4]], width: usize, height: usize) {
+        let (far_u, far_v) = (((width - 1) as i64) << 32, ((height - 1) as i64) << 32);
+        let (mut u, mut v, mut a) = (self.u, self.v, self.alpha);
+        let at = |i: usize| pixels.get(i).map_or(0, |p| u32::from_le_bytes(*p));
+        for d in out {
+            let (cu, cv) = (u.clamp(0, far_u), v.clamp(0, far_v));
+            let (x, fx) = ((cu >> 32) as usize, (cu >> 24) as u32 & 255);
+            let (y, fy) = ((cv >> 32) as usize, (cv >> 24) as u32 & 255);
+            let i = y * width + x;
+            // past the last texel there is nothing to mix: its part is 0 there
+            let color = match (fx, fy) {
+                (0, 0) => at(i),
+                (_, 0) => mix(at(i), at(i + 1), fx),
+                (0, _) => mix(at(i), at(i + width), fy),
+                _ => mix(mix(at(i), at(i + 1), fx), mix(at(i + width), at(i + width + 1), fx), fy),
+            };
+            put(d, color, Span::alpha(a));
+            (u, v, a) = (u.wrapping_add(self.du), v.wrapping_add(self.dv), a.wrapping_add(self.dalpha));
+        }
+    }
+}
+
+fn draw_layer(out: &mut Band, l: &Layer, tex: &Tex) {
     if !(l.alpha.is_finite() && l.alpha > 0.0) {
         return;
     }
@@ -177,51 +334,69 @@ fn draw_layer(out: &mut Image, l: &Layer, tex: &Tex) {
     }
 }
 
-/// Rasterise one textured triangle: pixel centres inside it take the texture's colour at the
+/// Rasterise the rows of one textured triangle that `out` holds: pixel centres inside it take the texture's colour at the
 /// barycentric texture coordinate, at the interpolated opacity, blended source-over.
-fn fill_triangle(out: &mut Image, p: [[f64; 2]; 3], uv: [[f64; 2]; 3], al: [f64; 3], tex: &Tex) {
+fn fill_triangle(out: &mut Band, p: [[f64; 2]; 3], uv: [[f64; 2]; 3], al: [f64; 3], tex: &Tex) {
     let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
     if !area.is_finite() || area.abs() < 1e-12 {
         return;
     }
-    let (w, h) = (out.width as i64, out.height as i64);
+    let width = out.width as usize;
+    let rows = (out.pixels.len() / width.max(1)) as i64;
+    let (w, first, last) = (width as i64, out.top as i64, (out.top as i64 + rows).min(i64::from(out.height)));
     let minx = p.iter().map(|q| q[0]).fold(f64::INFINITY, f64::min).floor().max(0.0) as i64;
     let maxx = (p.iter().map(|q| q[0]).fold(f64::NEG_INFINITY, f64::max).ceil() as i64).min(w);
-    let miny = p.iter().map(|q| q[1]).fold(f64::INFINITY, f64::min).floor().max(0.0) as i64;
-    let maxy = (p.iter().map(|q| q[1]).fold(f64::NEG_INFINITY, f64::max).ceil() as i64).min(h);
+    let miny = (p.iter().map(|q| q[1]).fold(f64::INFINITY, f64::min).floor().max(0.0) as i64).max(first);
+    let maxy = (p.iter().map(|q| q[1]).fold(f64::NEG_INFINITY, f64::max).ceil() as i64).min(last);
     if minx >= maxx || miny >= maxy {
         return;
     }
-    let edge = |a: [f64; 2], b: [f64; 2], x: f64, y: f64| (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
-    let width = out.width as usize;
+    // Every weight is linear in x and y: its value at x = 0 of a row, and what one pixel adds.
+    let edge = |a: [f64; 2], b: [f64; 2], x: f64, y: f64| ((b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0])) / area;
+    let step = |a: [f64; 2], b: [f64; 2]| -(b[1] - a[1]) / area;
+    let steps = [step(p[1], p[2]), step(p[2], p[0]), step(p[0], p[1])];
+    let across = |v: [f64; 3], at: [f64; 3]| at[0] * v[0] + at[1] * v[1] + at[2] * v[2];
+    let us = [uv[0][0], uv[1][0], uv[2][0]];
+    let vs = [uv[0][1], uv[1][1], uv[2][1]];
+    let slope = [across(us, steps), across(vs, steps), across(al, steps)];
+    let size = match tex {
+        Tex::Image { width, height, .. } => (*width as f64, *height as f64),
+        Tex::Solid(_) => (0.0, 0.0),
+    };
     for y in miny..maxy {
         // Sample a hair off the pixel centre so a point on an edge shared by two triangles falls
         // in exactly one of them (no double-blended seams).
-        let fy = y as f64 + 0.5 + 2.31e-6;
-        for x in minx..maxx {
-            let fx = x as f64 + 0.5 + 1.17e-6;
-            let w0 = edge(p[1], p[2], fx, fy) / area;
-            let w1 = edge(p[2], p[0], fx, fy) / area;
-            let w2 = edge(p[0], p[1], fx, fy) / area;
-            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                continue;
-            }
-            let u = w0 * uv[0][0] + w1 * uv[1][0] + w2 * uv[2][0];
-            let v = w0 * uv[0][1] + w1 * uv[1][1] + w2 * uv[2][1];
-            let alpha = (w0 * al[0] + w1 * al[1] + w2 * al[2]) as f32;
-            if alpha <= 0.0 {
-                continue;
-            }
-            let s = tex.sample(u, v);
-            let i = (y as usize * width + x as usize) * 4;
-            let Some(d) = out.pixels.get_mut(i..i + 4) else { continue };
-            let sa = s[3] * alpha / 255.0;
-            for k in 0..4 {
-                let src = s[k] * alpha;
-                let v = src + d[k] as f32 * (1.0 - sa);
-                d[k] = v.round().clamp(0.0, 255.0) as u8;
+        let (fy, fx) = (y as f64 + 0.5 + 2.31e-6, 0.5 + 1.17e-6);
+        let at = [edge(p[1], p[2], fx, fy), edge(p[2], p[0], fx, fy), edge(p[0], p[1], fx, fy)];
+        // The pixels of this row between the edges.
+        let (mut lo, mut hi) = (minx as f64, maxx as f64 - 1.0);
+        for (value, step) in at.iter().zip(steps) {
+            if step == 0.0 {
+                if *value < 0.0 {
+                    hi = -1.0;
+                }
+            } else if step > 0.0 {
+                lo = lo.max((-value / step).ceil());
+            } else {
+                hi = hi.min((-value / step).floor());
             }
         }
+        if lo > hi {
+            continue;
+        }
+        let row = (y - first) as usize * width;
+        let Some(pixels) = out.pixels.get_mut(row + lo as usize..=row + hi as usize) else { continue };
+        let from = |v: [f64; 3], slope: f64| across(v, at) + slope * lo;
+        let texel = |at: f64, size: f64| fixed(at * size - 0.5).saturating_add(1 << 23);
+        let span = Span {
+            u: texel(from(us, slope[0]), size.0),
+            v: texel(from(vs, slope[1]), size.1),
+            alpha: fixed(from(al, slope[2])),
+            du: fixed(slope[0] * size.0),
+            dv: fixed(slope[1] * size.1),
+            dalpha: fixed(slope[2]),
+        };
+        span.draw(pixels, tex);
     }
 }
 
@@ -516,5 +691,50 @@ mod tests {
         // Without parts the dynamic transitions still draw whole slides.
         let img = composite_transition(Some(&old), &new, None, &transition_frame("pan", "l", 0.5, 16.0 / 9.0));
         assert_ne!(img.pixel(80, 45), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn bands_drawn_by_several_threads_are_the_same_picture() {
+        let picture = |seed: u32| {
+            let mut img = solid(97, 61, [0, 0, 0, 255]);
+            for (n, p) in img.pixels.chunks_mut(4).enumerate() {
+                let v = (n as u32).wrapping_mul(2_654_435_761).wrapping_add(seed);
+                p[0] = (v >> 8) as u8;
+                p[1] = (v >> 16) as u8;
+                p[2] = (v >> 24) as u8;
+            }
+            img
+        };
+        let (old, new) = (picture(1), picture(77));
+        for (kind, option) in [("fade", "smoothly"), ("wipe", "ru"), ("cube", "l"), ("vortex", "l"), ("ripple", "center")] {
+            let layers = transition_frame(kind, option, 0.4, 97.0 / 61.0);
+            let one = composite_transition(Some(&old), &new, None, &layers);
+            for threads in [2, 7, 200] {
+                assert_eq!(composite_transition_with(Some(&old), &new, None, &layers, (97, 61), threads).pixels, one.pixels, "{kind} with {threads}");
+            }
+        }
+        let small = composite_transition_with(Some(&old), &new, None, &transition_frame("fade", "smoothly", 1.0, 1.0), (48, 30), 3);
+        assert_eq!((small.width, small.height, small.pixels.len()), (48, 30, 48 * 30 * 4));
+        assert!(composite_transition_with(None, &Image::default(), None, &[], (0, 0), 4).pixels.is_empty());
+    }
+
+    /// How long a full HD frame takes: `cargo test --release -p deckcraft-render frame_times -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn frame_times() {
+        let old = solid(1920, 1080, OLD);
+        let new = solid(1920, 1080, NEW);
+        for (kind, option) in
+            [("fade", "smoothly"), ("push", "l"), ("wipe", "r"), ("cube", "l"), ("vortex", "l"), ("ripple", "center"), ("dissolve", "")]
+        {
+            let layers = transition_frame(kind, option, 0.45, 16.0 / 9.0);
+            for threads in [1, 6] {
+                let start = std::time::Instant::now();
+                for _ in 0..5 {
+                    std::hint::black_box(composite_transition_with(Some(&old), &new, None, &layers, (1920, 1080), threads));
+                }
+                println!("{kind:10} {threads} threads: {:.1} ms", start.elapsed().as_secs_f64() * 200.0);
+            }
+        }
     }
 }
