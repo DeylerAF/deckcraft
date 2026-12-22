@@ -21,7 +21,15 @@ fn convert_within_budget(presentation: &mut craft_pptx::Presentation, budget: us
         return Ok(());
     }
 
-    let mut audio_ids: HashSet<_> = presentation.slides.iter().filter_map(|slide| slide.transition.as_ref()?.sound).collect();
+    // The sounds of transitions and of effects are written as WAV too.
+    let mut audio_ids: HashSet<_> = presentation
+        .slides
+        .iter()
+        .flat_map(|slide| {
+            let transition = slide.transition.as_ref().and_then(|t| t.sound);
+            transition.into_iter().chain(slide.animations.iter().filter_map(|a| a.sound))
+        })
+        .collect();
     let mut collect_audio = |shapes: &[craft_pptx::Shape]| {
         craft_pptx::walk(shapes, &mut |shape, _| {
             if let craft_pptx::ShapeKind::Media(clip) = &shape.kind

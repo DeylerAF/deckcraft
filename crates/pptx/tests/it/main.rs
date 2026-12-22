@@ -10,6 +10,7 @@ mod corpus_media;
 mod corpus_style;
 mod corpus_themes;
 mod default_text_style;
+mod effect_sounds;
 mod export_scale;
 mod fills;
 mod kept_parts;

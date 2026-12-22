@@ -8,13 +8,21 @@
 //! - else effect by effect: the ones nobody changed play what they played, the others are written anew.
 //!
 //! What craft-pptx writes anew is corrected on the way where it means something else in PowerPoint ([`mend`]).
+//! The sounds are not kept: each animation's sound is in the model, and [`sound_on`] puts it on the effects that
+//! play the animation, whichever of the two ways the timing is written.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_xml::{El, Local, Node, value};
 use deckcraft_model::anim::{AnimClass, Animation, KeptTiming, TextBuild};
-use deckcraft_model::{Shape, ShapeId, ShapeKind, Slide, find_shape};
+use deckcraft_model::{MediaId, Shape, ShapeId, ShapeKind, Slide, find_shape};
+
+/// A sound of an effect as the slide's relationships name it: the relationship and the name the file gives it.
+pub struct SoundRef {
+    pub id: String,
+    pub name: String,
+}
 
 /// The deepest a timing is followed.
 const MAX_DEPTH: usize = 64;
@@ -247,6 +255,27 @@ pub fn amend(slide: &mut Slide, timing: &El) {
     }
 }
 
+/// The sound of each animation that the timing gives one: the animation's index, and the relationship and the name
+/// of its `p:sndTgt`. The first effect of an animation that has a sound counts. A sound is read from the slide's
+/// relationships by the caller, so a sound with no relationship or no part leaves its effect silent.
+pub fn sounds(timing: &El, animations: &[Animation]) -> Vec<(usize, String, String)> {
+    let found = effects_of(timing);
+    if found.len() > MAX_EFFECTS {
+        return vec![];
+    }
+    pair(&found, animations, |id| Some(id.0), false)
+        .iter()
+        .enumerate()
+        .filter_map(|(j, effects)| {
+            effects.iter().find_map(|&e| {
+                let target = found.get(e)?.as_ref()?.node.find(Local("sndTgt"))?;
+                let rid = target.attr_local("embed").filter(|rid| !rid.is_empty())?;
+                Some((j, rid.to_string(), target.attr_local("name").unwrap_or("").to_string()))
+            })
+        })
+        .collect()
+}
+
 /// What else of a slide its timing speaks of: how many paragraphs the texts have that come piece by piece, and
 /// the settings of the films. `None` when it speaks of a shape that is not there.
 fn about<'a>(timing: &El, shape: impl Fn(u32) -> Option<&'a Shape>) -> Option<String> {
@@ -334,7 +363,9 @@ fn renamed(now: &[Animation], was: &[Animation]) -> Option<HashMap<u32, u32>> {
     }
     let mut ids = HashMap::new();
     for (now, was) in now.iter().zip(was) {
-        if now.trigger.is_some() != was.trigger.is_some() || (Animation { shape: was.shape, trigger: was.trigger, ..now.clone() }) != *was {
+        // A sound is written from the model whatever the timing says, so a changed sound keeps the timing.
+        let same = Animation { shape: was.shape, trigger: was.trigger, sound: was.sound, ..now.clone() };
+        if now.trigger.is_some() != was.trigger.is_some() || same != *was {
             return None;
         }
         for (now, was) in std::iter::once((now.shape, was.shape)).chain(now.trigger.zip(was.trigger)) {
@@ -348,13 +379,15 @@ fn renamed(now: &[Animation], was: &[Animation]) -> Option<HashMap<u32, u32>> {
 }
 
 /// The timing the slide was read with, when it still says what the slide does.
-fn whole(slide: &Slide, kept: &KeptTiming, written: &HashMap<u32, u32>) -> Option<String> {
+fn whole(slide: &Slide, kept: &KeptTiming, written: &HashMap<u32, u32>, sounds: &HashMap<MediaId, SoundRef>) -> Option<String> {
     let ids = renamed(&slide.animations, &kept.animations)?;
     let now = |id: u32| ids.get(&id).copied().unwrap_or(id);
     let mut timing = craft_drawingml::xmlx::parse(kept.xml.as_bytes()).ok()?;
     if about(&timing, |id| find_shape(&slide.shapes, ShapeId(now(id))))? != kept.about {
         return None;
     }
+    // The effects of each animation as they were read, before the shapes are renumbered.
+    let of = pair(&effects_of(&timing), &kept.animations, |id| Some(id.0), true);
     let mut lost = false;
     walk_mut(&mut timing, 0, &mut |e| {
         if let Some(id) = number(e, "spid") {
@@ -364,7 +397,11 @@ fn whole(slide: &Slide, kept: &KeptTiming, written: &HashMap<u32, u32>) -> Optio
             }
         }
     });
-    (!lost).then(|| timing.to_xml())
+    if lost {
+        return None;
+    }
+    sound_on(&mut timing, &of, &slide.animations, sounds);
+    Some(timing.to_xml())
 }
 
 /// Does the animation still play what it played? When it starts and how long it takes may have changed.
@@ -380,6 +417,7 @@ fn plays_the_same(now: &Animation, was: &Animation) -> bool {
         bounce_end: 0.0,
         auto_reverse: false,
         trigger: None,
+        sound: None,
         paragraph: a.paragraph.map(|_| 0),
         ..a.clone()
     };
@@ -488,7 +526,7 @@ fn build_of<'a>(timing: &'a El, shape: u32, group: &str) -> Option<&'a El> {
 }
 
 /// Gives the effects of a timing written anew what the ones that nobody changed played.
-fn regrow(made: &mut El, slide: &Slide, kept: &KeptTiming, written: &HashMap<u32, u32>) {
+fn regrow(made: &mut El, slide: &Slide, kept: &KeptTiming, of: &[Vec<usize>]) {
     let Ok(old) = craft_drawingml::xmlx::parse(kept.xml.as_bytes()) else { return };
     let before = effects_of(&old);
     let of_before = pair(&before, &kept.animations, |id| Some(id.0), true);
@@ -496,11 +534,10 @@ fn regrow(made: &mut El, slide: &Slide, kept: &KeptTiming, written: &HashMap<u32
     let mut builds: Vec<El> = vec![];
     {
         let after = effects_of(made);
-        let of_after = pair(&after, &slide.animations, |id| written.get(&id.0).copied(), false);
         let mut used = vec![false; kept.animations.len()];
         // A chart that comes piece by piece is one group of effects.
         let mut groups: HashMap<(u32, &str), String> = HashMap::new();
-        for (now, to) in slide.animations.iter().zip(&of_after) {
+        for (now, to) in slide.animations.iter().zip(of) {
             let same = |i: &usize| !used[*i] && kept.animations.get(*i).is_some_and(|was| was.shape == now.shape && plays_the_same(now, was));
             let Some(i) = (0..used.len()).find(same) else { continue };
             used[i] = true;
@@ -569,19 +606,74 @@ fn place(xml: &str) -> Option<std::ops::Range<usize>> {
     Some(at..at)
 }
 
-/// A written slide with the timing it should have. `written` are the numbers its shapes were written with.
-pub fn restore(xml: &str, slide: &Slide, written: &HashMap<u32, u32>) -> Option<String> {
+/// The number a time node added now takes: one more than the largest in the timing.
+fn next_time_node(timing: &El) -> u32 {
+    let mut max = 0;
+    walk(timing, 0, &mut |e| {
+        if e.is(Local("cTn")) {
+            max = max.max(number(e, "id").unwrap_or(0));
+        }
+    });
+    max.saturating_add(1)
+}
+
+/// Adds a sound to an effect as PowerPoint writes it: a `p:audio` in the effect's `p:subTnLst`, with a media node
+/// of its own that names the sound's part. `id` is the next free number: the media node's time node takes it.
+fn attach_sound(effect: &mut El, id: &mut u32, sound: &SoundRef) {
+    if effect.child(Local("subTnLst")).is_none() {
+        effect.push(El::new("p:subTnLst"));
+    }
+    let time_id = *id;
+    *id = id.saturating_add(1);
+    let time = El::new("p:cTn").with_attr("id", time_id).with_attr("fill", "hold").with_attr("display", "0");
+    let time = time.with_child(El::new("p:stCondLst").with_child(El::new("p:cond").with_attr("delay", "0")));
+    let media = El::new("p:cMediaNode").with_child(time);
+    let target = El::new("p:tgtEl").with_child(El::new("p:sndTgt").with_attr("r:embed", &sound.id).with_attr("name", &sound.name));
+    let node = El::new("p:audio").with_child(media.with_child(target));
+    if let Some(list) = effect.child_mut(Local("subTnLst")) {
+        list.push(node);
+    }
+}
+
+/// Puts each animation's sound on the effects that play it. `of[j]` are the effects of animation `j`, numbered as
+/// [`effects_of`] numbers them. An animation with no sound, or one whose sound has no part, gets none.
+fn sound_on(timing: &mut El, of: &[Vec<usize>], animations: &[Animation], sounds: &HashMap<MediaId, SoundRef>) {
+    let mut on: HashMap<usize, &SoundRef> = HashMap::new();
+    for (animation, effects) in animations.iter().zip(of) {
+        if let Some(sound) = animation.sound.and_then(|m| sounds.get(&m)) {
+            on.extend(effects.iter().map(|&e| (e, sound)));
+        }
+    }
+    if on.is_empty() {
+        return;
+    }
+    let mut id = next_time_node(timing);
+    if let Some(nodes) = timing.child_mut(Local("tnLst")) {
+        each_effect(nodes, &mut 0, 0, &mut |at, node| {
+            if let Some(sound) = on.get(&at) {
+                attach_sound(node, &mut id, sound);
+            }
+        });
+    }
+}
+
+/// A written slide with the timing it should have. `written` are the numbers its shapes were written with, and
+/// `sounds` the relationship of each sound the slide plays.
+pub fn restore(xml: &str, slide: &Slide, written: &HashMap<u32, u32>, sounds: &HashMap<MediaId, SoundRef>) -> Option<String> {
     let place = place(xml)?;
-    let timing = match slide.timing.as_ref().and_then(|kept| whole(slide, kept, written)) {
+    let timing = match slide.timing.as_ref().and_then(|kept| whole(slide, kept, written, sounds)) {
         Some(timing) => timing,
         None if place.is_empty() => return None,
         None => {
             let mut timing = craft_drawingml::xmlx::parse(&xml.as_bytes()[place.clone()]).ok()?;
             mend_all(&mut timing);
+            // The effects of each animation as they are written, before what was kept replaces some of them.
+            let of = pair(&effects_of(&timing), &slide.animations, |id| written.get(&id.0).copied(), false);
             if let Some(kept) = &slide.timing {
-                regrow(&mut timing, slide, kept, written);
+                regrow(&mut timing, slide, kept, &of);
             }
             count(&mut timing);
+            sound_on(&mut timing, &of, &slide.animations, sounds);
             timing.to_xml()
         }
     };

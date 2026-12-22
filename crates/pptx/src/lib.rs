@@ -10,6 +10,7 @@
 mod audio;
 mod cfb;
 mod convert;
+mod effect_sounds;
 mod timing;
 mod xml;
 
@@ -537,7 +538,7 @@ fn post_import_timing(bytes: &[u8], pres: &mut Presentation) {
     let Ok(mut pkg) = craft_opc::LazyPackage::open(bytes, &craft_pptx::LIMITS) else {
         return;
     };
-    let types = if need_ole {
+    let types = if need_ole || need_timing {
         pkg.read_optional_limited("[Content_Types].xml", craft_pptx::MAX_XML_PART as u64)
             .unwrap_or(None)
             .map(|bytes| craft_opc::ContentTypes::parse(&bytes))
@@ -564,12 +565,19 @@ fn post_import_timing(bytes: &[u8], pres: &mut Presentation) {
         if need_ole && pres.slides.get(i).is_some_and(|sl| has_unpreviewed_ole_shapes(&sl.shapes)) {
             apply_ole_vml_previews(&mut pkg, &types, &target, &se, pres, i);
         }
-        let Some(slide_arc) = pres.slides.get_mut(i) else { break };
         // A timing with an addition of a later version comes in two versions, as the reader takes it.
         if se.child(craft_xml::Local("timing")).is_none() {
             craft_drawingml::xmlx::resolve_mc(&mut se);
         }
         let Some(timing) = se.child(craft_xml::Local("timing")) else { continue };
+        // The sounds of the effects become media items first, so the model holds them whether or not the timing is kept.
+        let sounds = effect_sounds::read(&mut pkg, &types, &target, timing, pres, i);
+        let Some(slide_arc) = pres.slides.get_mut(i) else { break };
+        for (animation, media) in sounds {
+            if let Some(a) = std::sync::Arc::make_mut(slide_arc).animations.get_mut(animation) {
+                a.sound = Some(media);
+            }
+        }
         timing::amend(std::sync::Arc::make_mut(slide_arc), timing);
         if need_media && has_media_shapes(&slide_arc.shapes) {
             apply_media_timing(timing, &mut std::sync::Arc::make_mut(slide_arc).shapes);
@@ -1007,7 +1015,7 @@ fn patch_large_geom_adjs(xml_bytes: &[u8], adjs: &[(u32, &[f64])]) -> Vec<u8> {
     xml.into_bytes()
 }
 
-fn patch_exported_slides(p: &Presentation, bytes: Vec<u8>) -> Result<Vec<u8>, PptxError> {
+fn patch_exported_slides(p: &Presentation, exported: &craft_pptx::Presentation, bytes: Vec<u8>) -> Result<Vec<u8>, PptxError> {
     let slide_media: Vec<Vec<(u32, &deckcraft_model::MediaClip)>> = p.slides.iter().map(|s| collect_export_media(&s.shapes)).collect();
     let slide_grp_pics: Vec<std::collections::HashSet<u32>> = p.slides.iter().map(|s| collect_grp_fill_pic_spids(&s.shapes)).collect();
     let slide_adjs: Vec<Vec<(u32, &[f64])>> = p.slides.iter().map(|s| collect_large_geom_adjs(&s.shapes)).collect();
@@ -1023,6 +1031,7 @@ fn patch_exported_slides(p: &Presentation, bytes: Vec<u8>) -> Result<Vec<u8>, Pp
     let pres_path = root_rels.first("officeDocument").map(|r| r.target.clone()).unwrap_or_else(|| "ppt/presentation.xml".into());
     let pres_rels = pkg.rels(&pres_path);
     let mut patches: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+    let mut parts = effect_sounds::Parts::new(&pkg, exported);
     if let Some(pres_bytes) = pkg.get(&pres_path)
         && let Ok(pres_el) = craft_drawingml::xmlx::parse(pres_bytes)
         && let Some(list) = pres_el.child(craft_xml::Local("sldIdLst"))
@@ -1053,8 +1062,12 @@ fn patch_exported_slides(p: &Presentation, bytes: Vec<u8>) -> Result<Vec<u8>, Pp
                     assign_spids(&slide.shapes, |spid, s| {
                         written.entry(s.id.0).or_insert(spid);
                     });
-                    if let Some(xml) = std::str::from_utf8(&patched).ok().and_then(|xml| timing::restore(xml, slide, &written)) {
+                    // The sounds join the save only with the timing that plays them: a slide written without it adds no part.
+                    let plan = parts.plan(&pkg, &patches, target, slide);
+                    let restored = std::str::from_utf8(&patched).ok().and_then(|xml| timing::restore(xml, slide, &written, &plan.sounds));
+                    if let Some(xml) = restored {
                         patched = xml.into_bytes();
+                        parts.commit(plan, &mut patches);
                     }
                 }
                 patches.insert(target.to_string(), patched);
@@ -1064,13 +1077,21 @@ fn patch_exported_slides(p: &Presentation, bytes: Vec<u8>) -> Result<Vec<u8>, Pp
     if patches.is_empty() {
         return Ok(bytes);
     }
-    let entries: Vec<(String, Vec<u8>)> = pkg
+    if parts.any() {
+        // The new sound parts are declared with the package's content types.
+        let declared = patches.get("[Content_Types].xml").cloned().or_else(|| pkg.get("[Content_Types].xml").map(<[u8]>::to_vec));
+        if let Some(xml) = declared.and_then(|xml| parts.declare(xml)) {
+            patches.insert("[Content_Types].xml".to_string(), xml);
+        }
+    }
+    let mut entries: Vec<(String, Vec<u8>)> = pkg
         .names()
         .filter_map(|name| {
             let data = patches.remove(name).or_else(|| pkg.get(name).map(<[u8]>::to_vec))?;
             Some((name.to_string(), data))
         })
         .collect();
+    entries.extend(parts.entries());
     craft_opc::zip_entries(&entries).map_err(|e| PptxError::Write(e.to_string()))
 }
 
@@ -1087,7 +1108,7 @@ pub fn export_as(p: &Presentation, ext: &str) -> Result<Vec<u8>, PptxError> {
     let mut exported = convert::pres_to_craft(p);
     audio::convert_embedded_flac(&mut exported)?;
     let bytes = craft_pptx::export_as(&exported, &DeckDefaults, &ext)?;
-    patch_exported_slides(p, bytes)
+    patch_exported_slides(p, &exported, bytes)
 }
 
 #[cfg(test)]
