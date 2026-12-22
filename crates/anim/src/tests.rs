@@ -164,6 +164,17 @@ fn emphasis_returns_or_persists() {
     assert!((tl.state(ShapeId(1), None, 2, 0.0).rotate - 90.0).abs() < 1e-9);
 }
 
+/// A file has the turn the other way round as fewer than 0 degrees, and the option says it again.
+#[test]
+fn a_turn_the_other_way_round_is_one() {
+    for amount in [None, Some(360.0), Some(-360.0)] {
+        let mut spin = anim(1, AnimClass::Emphasis, "spin", AnimStart::OnClick);
+        (spin.option, spin.amount) = ("counterClockwise".into(), amount);
+        let tl = Timeline::new(&slide_with(vec![spin]), W, H);
+        assert!(tl.state(ShapeId(1), None, 0, 0.5).rotate < -1.0, "{amount:?}");
+    }
+}
+
 #[test]
 fn color_emphasis_tints() {
     let mut a = anim(1, AnimClass::Emphasis, "fillColor", AnimStart::OnClick);

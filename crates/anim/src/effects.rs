@@ -270,8 +270,9 @@ impl EffectSpec {
             "teeter" => st.rotate = 8.0 * (p * 4.0 * PI).sin() * (1.0 - p * 0.5),
             "spin" => {
                 let amt = self.amount.filter(|a| a.is_finite()).unwrap_or(360.0).clamp(-36_000.0, 36_000.0);
-                let sign = if self.option == "counterClockwise" { -1.0 } else { 1.0 };
-                st.rotate = sign * amt * e;
+                // A file says it twice: the option, and a turn of fewer than 0 degrees.
+                let amt = if self.option == "counterClockwise" { -amt.abs() } else { amt };
+                st.rotate = amt * e;
             }
             "growShrink" => {
                 let amt = self.amount.filter(|a| a.is_finite() && *a > 0.0).unwrap_or(1.5).clamp(0.0, 100.0);

@@ -319,6 +319,7 @@ pub struct Animation {
     pub preset_subtype: Option<u32>,
     /// After animation: dim to colour, hide, hide on next click.
     pub after: Option<String>,
+    /// The embedded sound the effect plays, as a media item of the presentation.
     pub sound: Option<crate::MediaId>,
     pub smooth_start: f64,
     pub smooth_end: f64,

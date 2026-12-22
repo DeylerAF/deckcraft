@@ -270,7 +270,8 @@ pub fn default_path(effect: &str, option: &str) -> String {
     match effect {
         "arcs" => format!("M 0 0 C {} {} {} {} {dx} {dy} E", dx * 0.1 + dy * 0.5, dy * 0.1 - dx * 0.5, dx * 0.9 + dy * 0.5, dy * 0.9 - dx * 0.5),
         "turns" => format!("M 0 0 L {} {} C {} {} {dx} {} {dx} {dy} E", dx * 0.5, dy * 0.5, dx, dy * 0.5, dy * 0.75),
-        "shapes" => "M 0 0 C 0.1 0 0.1 0.15 0 0.15 C -0.1 0.15 -0.1 0 0 0 Z E".into(),
+        // A circle, a diamond, a hexagon…, as the player draws them.
+        "shapes" => deckcraft_anim::default_path(effect, option),
         "loops" => "M 0 0 C 0.1 -0.1 0.2 0.1 0.1 0.1 C 0 0.1 0.1 -0.1 0.25 0 E".into(),
         other => deckcraft_model::anim::preset_path(other).unwrap_or_else(|| format!("M 0 0 L {dx} {dy} E")),
     }
@@ -822,6 +823,21 @@ mod tests {
         assert_eq!(path_of(&mut s).as_deref(), Some("M 0 0 L 0.25 0 L 0.25 0.25 Z E"));
         s.execute("animation.set", &json!({"effect": "customPath", "ids": [id]})).unwrap();
         assert_eq!(path_of(&mut s).as_deref(), Some("M 0 0 L 0 0.25 E"));
+    }
+
+    /// Each shape of the «Shapes» path is its own: they were all the circle.
+    #[test]
+    fn the_shapes_path_follows_its_option() {
+        let mut s = Session::with_new();
+        let id = shape(&mut s);
+        s.execute("animation.add", &json!({"effect": "shapes", "class": "path", "ids": [id]})).unwrap();
+        let mut seen = vec![path_of(&mut s).unwrap()];
+        for option in ["diamond", "hexagon", "triangle", "square", "trapezoid", "octagon", "parallelogram", "pentagon"] {
+            s.execute("animation.options", &json!({"index": 0, "option": option})).unwrap();
+            let path = path_of(&mut s).unwrap();
+            assert!(!seen.contains(&path), "{option}");
+            seen.push(path);
+        }
     }
 
     #[test]
