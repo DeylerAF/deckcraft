@@ -558,6 +558,7 @@ fn post_import_timing(bytes: &[u8], pres: &mut Presentation) {
     let Some(list) = pres_el.child(craft_xml::Local("sldIdLst")) else {
         return;
     };
+    let mut sounds_read = effect_sounds::Known::new();
     for (i, s) in list.children(craft_xml::Local("sldId")).take(MAX_SLIDE_ENTRIES).enumerate() {
         let Some(target) = s.attr_local("r:id").and_then(|rid| pres_rels.target(rid)).map(str::to_string) else { continue };
         let Ok(Some(sb)) = pkg.read_limited(&target, craft_pptx::MAX_XML_PART as u64) else { continue };
@@ -571,7 +572,7 @@ fn post_import_timing(bytes: &[u8], pres: &mut Presentation) {
         }
         let Some(timing) = se.child(craft_xml::Local("timing")) else { continue };
         // The sounds of the effects become media items first, so the model holds them whether or not the timing is kept.
-        let sounds = effect_sounds::read(&mut pkg, &types, &target, timing, pres, i);
+        let sounds = effect_sounds::read(&mut pkg, &types, &target, timing, pres, i, &mut sounds_read);
         let Some(slide_arc) = pres.slides.get_mut(i) else { break };
         for (animation, media) in sounds {
             if let Some(a) = std::sync::Arc::make_mut(slide_arc).animations.get_mut(animation) {

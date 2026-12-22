@@ -429,3 +429,31 @@ fn a_sound_on_a_legacy_motion_path_survives_an_edit_of_its_effect() {
     assert!(timing.contains(r#"ptsTypes="AA""#), "{timing}");
     assert!(timing.contains(r#"presetClass="path""#), "{timing}");
 }
+
+#[test]
+fn a_sound_that_many_effects_play_is_read_once_and_kept_by_every_one() {
+    // 110 slides of 20 effects each play one 1 MiB sound: 2.2 GB of reads, more than a package may read in all.
+    const SLIDES: usize = 110;
+    const EFFECTS: u32 = 20;
+    let mut data = wav(1);
+    data.resize(1 << 20, 0);
+    let slides: Vec<Slide> = (0..SLIDES)
+        .map(|_| {
+            let effects: String = (0..EFFECTS)
+                .map(|k| {
+                    let start = 3 + 5 * k;
+                    fade(start, 7 + k % 2, 0, &audio_sub(start + 4, "Applause.wav"))
+                })
+                .collect();
+            Slide { timing: timing(&effects), rels: sound_rel("sound1.wav") }
+        })
+        .collect();
+    let p = read_file(&file(&slides, &[("ppt/media/sound1.wav", data.clone())]));
+    let kept: Vec<usize> = p.slides.iter().map(|s| s.animations.iter().filter(|a| a.sound.is_some()).count()).collect();
+    assert_eq!(kept.iter().filter(|n| **n != EFFECTS as usize).count(), 0, "slides keeping their sounds: {kept:?}");
+    let saved = save(&p);
+    assert_eq!(sound_parts(&saved).len(), 1, "{:?}", sound_parts(&saved));
+    for n in 1..=SLIDES {
+        assert_eq!(sounds_of(&saved, n).len(), EFFECTS as usize, "slide {n}");
+    }
+}

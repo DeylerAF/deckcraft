@@ -16,6 +16,10 @@ use crate::timing::{self, SoundRef};
 const CONTENT_TYPES: &str = "[Content_Types].xml";
 const EMPTY_RELATIONSHIPS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#;
 
+/// The media item of each sound part that a package's slides have been read with, by part name; `None` for a part
+/// that could not be read. It lives as long as the package's read, so a part is read once however many effects play it.
+pub(crate) type Known = HashMap<String, Option<MediaId>>;
+
 /// Reads the sounds of a slide's effects. Returns each sound's animation (its index in the slide) with the media item
 /// the sound became. A sound whose relationship is missing, external or not a media one, or whose part is missing, is
 /// left out, so its effect plays without one.
@@ -26,6 +30,7 @@ pub(crate) fn read(
     timing: &El,
     pres: &mut Presentation,
     slide: usize,
+    known: &mut Known,
 ) -> Vec<(usize, MediaId)> {
     let animations = pres.slides.get(slide).map(|s| s.animations.clone()).unwrap_or_default();
     let found = timing::sounds(timing, &animations);
@@ -37,14 +42,28 @@ pub(crate) fn read(
     for (animation, rid, name) in found {
         let Some(rel) = rels.by_id(&rid).filter(|rel| !rel.external && matches!(rel.kind(), "audio" | "media")) else { continue };
         let part = rel.target.clone();
-        let Ok(Some(data)) = pkg.read_limited(&part, craft_pptx::MAX_PART) else { continue };
-        let name = if name.is_empty() { craft_opc::file_of(&part).to_string() } else { name };
-        let content = types.of(&part).filter(|ct| !ct.is_empty()).map_or_else(|| audio_type(extension(&part)).to_string(), str::to_string);
-        if let Some(id) = pres.add_media(&name, &content, data) {
+        // Each read counts against the package's read budget, so a part that many effects play is read only once.
+        let id = match known.get(&part) {
+            Some(id) => *id,
+            None => {
+                let id = add_sound(pkg, types, &part, &name, pres);
+                known.insert(part, id);
+                id
+            }
+        };
+        if let Some(id) = id {
             read.push((animation, id));
         }
     }
     read
+}
+
+/// Reads a sound part into the model. `None` when the part cannot be read.
+fn add_sound(pkg: &mut LazyPackage, types: &ContentTypes, part: &str, name: &str, pres: &mut Presentation) -> Option<MediaId> {
+    let Ok(Some(data)) = pkg.read_limited(part, craft_pptx::MAX_PART) else { return None };
+    let name = if name.is_empty() { craft_opc::file_of(part).to_string() } else { name.to_string() };
+    let content = types.of(part).filter(|ct| !ct.is_empty()).map_or_else(|| audio_type(extension(part)).to_string(), str::to_string);
+    pres.add_media(&name, &content, data)
 }
 
 /// The parts that a save adds for sounds: one part for each sound, however many effects and slides play it.
