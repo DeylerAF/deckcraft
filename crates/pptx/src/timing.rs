@@ -162,9 +162,98 @@ fn each_effect(e: &mut El, at: &mut usize, depth: usize, visit: &mut impl FnMut(
     }
 }
 
-fn mend_all(timing: &mut El) {
+/// Calls `visit` on the node of every effect of a timing.
+fn each_effect_of(timing: &mut El, mut visit: impl FnMut(&mut El)) {
     if let Some(nodes) = timing.child_mut(Local("tnLst")) {
-        each_effect(nodes, &mut 0, 0, &mut |_, node| mend(node));
+        each_effect(nodes, &mut 0, 0, &mut |_, node| visit(node));
+    }
+}
+
+/// Writes every effect the way PowerPoint numbers it. A timing that is kept and one that is written anew both go
+/// through here; amend reads the numbers as the file has them.
+fn mend_all(timing: &mut El) {
+    each_effect_of(timing, |node| {
+        mend(node);
+        mend_path(node);
+    });
+}
+
+/// PowerPoint's number of each motion path that has one of its own, by effect and option. A turn to the right or to
+/// the left has none: it keeps craft-pptx's number 43 with its subtype, as a custom path keeps its number.
+const PATH_NUMBERS: &[(&str, &str, u32)] = &[
+    ("lines", "down", 42),
+    ("lines", "up", 64),
+    ("lines", "right", 63),
+    ("lines", "left", 35),
+    ("arcs", "down", 37),
+    ("arcs", "up", 44),
+    ("arcs", "right", 58),
+    ("arcs", "left", 51),
+    ("turns", "down", 50),
+    ("turns", "up", 43),
+    ("shapes", "circle", 1),
+    ("shapes", "diamond", 3),
+    ("shapes", "hexagon", 4),
+    ("shapes", "square", 7),
+    ("shapes", "trapezoid", 8),
+    ("shapes", "octagon", 10),
+    ("shapes", "triangle", 13),
+    ("shapes", "parallelogram", 14),
+    ("shapes", "pentagon", 15),
+];
+
+/// The number PowerPoint has for a motion path of this effect and option, if it has one of its own.
+fn path_number(effect: &str, option: &str) -> Option<u32> {
+    PATH_NUMBERS.iter().find(|(e, o, _)| *e == effect && *o == option).map(|(_, _, number)| *number)
+}
+
+/// The effect and option that a motion path's number says. craft-pptx writes one number for lines, arcs and turns
+/// and gives the direction in the subtype (4 down, 1 up, 2 right, 8 left); PowerPoint has a number for each
+/// direction, and a file that has the direction in the subtype still means it. `way` is the subtype.
+fn path_of_number(preset: u32, way: u32) -> Option<(&'static str, &'static str)> {
+    let direction = |default: &'static str| match way {
+        4 => "down",
+        1 => "up",
+        2 => "right",
+        8 => "left",
+        _ => default,
+    };
+    Some(match preset {
+        64 => ("lines", direction("up")),
+        37 => ("arcs", direction("down")),
+        43 => ("turns", direction("up")),
+        42 => ("lines", "down"),
+        63 => ("lines", "right"),
+        35 => ("lines", "left"),
+        44 => ("arcs", "up"),
+        58 => ("arcs", "right"),
+        51 => ("arcs", "left"),
+        50 => ("turns", "down"),
+        1 => ("shapes", "circle"),
+        3 => ("shapes", "diamond"),
+        4 => ("shapes", "hexagon"),
+        7 => ("shapes", "square"),
+        8 => ("shapes", "trapezoid"),
+        10 => ("shapes", "octagon"),
+        13 => ("shapes", "triangle"),
+        14 => ("shapes", "parallelogram"),
+        15 => ("shapes", "pentagon"),
+        _ => return None,
+    })
+}
+
+/// Writes a motion path with the number PowerPoint has for its direction, and subtype 0. A path without a number of
+/// its own, a turn to the right or the left or a custom path, keeps its number and subtype.
+fn mend_path(node: &mut El) {
+    if class_of(node) != Some(AnimClass::Path) {
+        return;
+    }
+    let Some(preset) = number(node, "presetID") else { return };
+    let way = number(node, "presetSubtype").unwrap_or(0);
+    let Some((effect, option)) = path_of_number(preset, way) else { return };
+    if let Some(own) = path_number(effect, option) {
+        node.set_attr("presetID", own);
+        node.set_attr("presetSubtype", 0);
     }
 }
 
@@ -221,14 +310,15 @@ fn mend(node: &mut El) {
 /// Gives the animations that were read from `timing` the way they go, where craft-pptx has it the other way round.
 pub fn amend(slide: &mut Slide, timing: &El) {
     let mut timing = timing.clone();
-    mend_all(&mut timing);
+    // Entrances and exits are mended as they are read; a motion path keeps the number the file gives it.
+    each_effect_of(&mut timing, mend);
     let found = effects_of(&timing);
-    if found.len() > MAX_EFFECTS || !found.iter().flatten().any(|e| matches!(e.preset, 13 | 16 | 42 | 47)) {
+    if found.len() > MAX_EFFECTS || !found.iter().flatten().any(|e| misread(e.class, e.preset, e.way)) {
         return;
     }
     let pairs = {
         // The kinds that were read are the file's, before they were mended.
-        let kind = |a: &Animation| matches!(a.preset_id, Some(13 | 16 | 42 | 47));
+        let kind = |a: &Animation| a.preset_id.is_some_and(|preset| misread(a.class, preset, a.preset_subtype.unwrap_or(0)));
         let animations: Vec<Animation> = slide.animations.iter().map(|a| Animation { preset_id: None, ..a.clone() }).collect();
         let pairs = pair(&found, &animations, |id| Some(id.0), false);
         slide.animations.iter().zip(pairs).map(|(a, of)| kind(a).then_some(of).and_then(|of| of.first().copied())).collect::<Vec<_>>()
@@ -238,20 +328,44 @@ pub fn amend(slide: &mut Slide, timing: &El) {
         if a.preset_id != Some(e.preset) && !matches!((a.preset_id, e.preset), (Some(42), 47) | (Some(47), 42)) {
             continue;
         }
-        let option = match (a.class, e.preset, e.way) {
-            (AnimClass::Entrance | AnimClass::Exit, 16, 21) => "vertIn",
-            (AnimClass::Entrance | AnimClass::Exit, 16, 26) => "horzIn",
-            (AnimClass::Exit, 42, _) => "d",
-            (AnimClass::Exit, 47, _) => "u",
-            (AnimClass::Entrance, 13, way) => {
-                a.effect = "shape".into();
-                if way == 32 { "plusOut" } else { "plusIn" }
-            }
-            _ => continue,
-        };
+        match a.class {
+            AnimClass::Path => read_path(a, e.preset, e.way),
+            _ => read_entrance_exit(a, e),
+        }
+    }
+}
+
+/// An entrance or exit that craft-pptx reads as another effect, by the number PowerPoint gives it.
+fn read_entrance_exit(a: &mut Animation, e: &Effect<'_>) {
+    let option = match (a.class, e.preset, e.way) {
+        (AnimClass::Entrance | AnimClass::Exit, 16, 21) => "vertIn",
+        (AnimClass::Entrance | AnimClass::Exit, 16, 26) => "horzIn",
+        (AnimClass::Exit, 42, _) => "d",
+        (AnimClass::Exit, 47, _) => "u",
+        (AnimClass::Entrance, 13, way) => {
+            a.effect = "shape".into();
+            if way == 32 { "plusOut" } else { "plusIn" }
+        }
+        _ => return,
+    };
+    a.option = option.into();
+    a.preset_id = Some(e.preset);
+    a.preset_subtype = Some(e.way);
+}
+
+/// A motion path read by its number: the effect and option that the number says. The number and subtype stay.
+fn read_path(a: &mut Animation, preset: u32, way: u32) {
+    if let Some((effect, option)) = path_of_number(preset, way) {
+        a.effect = effect.into();
         a.option = option.into();
-        a.preset_id = Some(e.preset);
-        a.preset_subtype = Some(e.way);
+    }
+}
+
+/// Whether craft-pptx reads a preset as something other than PowerPoint means, so that amend corrects it.
+fn misread(class: AnimClass, preset: u32, way: u32) -> bool {
+    match class {
+        AnimClass::Path => path_of_number(preset, way).is_some(),
+        _ => matches!(preset, 13 | 16 | 42 | 47),
     }
 }
 
@@ -657,6 +771,31 @@ fn sound_on(timing: &mut El, of: &[Vec<usize>], animations: &[Animation], sounds
     }
 }
 
+/// Gives each motion path of a timing written anew the number its effect and option have in PowerPoint. craft-pptx
+/// writes the same number for every shape of the "Shapes" path, and its XML does not say which shape it is, so the
+/// option comes from the animation. `of[j]` are the effects of animation `j`, as in [`sound_on`].
+fn number_paths(timing: &mut El, of: &[Vec<usize>], animations: &[Animation]) {
+    let mut on: HashMap<usize, u32> = HashMap::new();
+    for (animation, effects) in animations.iter().zip(of) {
+        if animation.class != AnimClass::Path {
+            continue;
+        }
+        if let Some(number) = path_number(&animation.effect, &animation.option) {
+            on.extend(effects.iter().map(|&at| (at, number)));
+        }
+    }
+    if on.is_empty() {
+        return;
+    }
+    if let Some(nodes) = timing.child_mut(Local("tnLst")) {
+        each_effect(nodes, &mut 0, 0, &mut |at, node| {
+            if let Some(number) = on.get(&at) {
+                node.set_attr("presetID", *number);
+            }
+        });
+    }
+}
+
 /// A written slide with the timing it should have. `written` are the numbers its shapes were written with, and
 /// `sounds` the relationship of each sound the slide plays.
 pub fn restore(xml: &str, slide: &Slide, written: &HashMap<u32, u32>, sounds: &HashMap<MediaId, SoundRef>) -> Option<String> {
@@ -669,6 +808,7 @@ pub fn restore(xml: &str, slide: &Slide, written: &HashMap<u32, u32>, sounds: &H
             mend_all(&mut timing);
             // The effects of each animation as they are written, before what was kept replaces some of them.
             let of = pair(&effects_of(&timing), &slide.animations, |id| written.get(&id.0).copied(), false);
+            number_paths(&mut timing, &of, &slide.animations);
             if let Some(kept) = &slide.timing {
                 regrow(&mut timing, slide, kept, &of);
             }

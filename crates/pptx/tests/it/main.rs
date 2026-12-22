@@ -21,6 +21,7 @@ mod master_text_styles;
 mod math_ns;
 mod media_export_audio;
 mod media_timing;
+mod motion_numbers;
 mod notes;
 mod ole;
 mod ole_vml;
