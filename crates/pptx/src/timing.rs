@@ -759,25 +759,28 @@ fn place(xml: &str) -> Option<std::ops::Range<usize>> {
     Some(at..at)
 }
 
-/// The number a time node added now takes: one more than the largest in the timing.
-fn next_time_node(timing: &El) -> u32 {
+/// The number a time node added now takes: one more than the largest in the timing. `None` when the largest is the
+/// last number there is.
+fn next_time_node(timing: &El) -> Option<u32> {
     let mut max = 0;
     walk(timing, 0, &mut |e| {
         if e.is(Local("cTn")) {
             max = max.max(number(e, "id").unwrap_or(0));
         }
     });
-    max.saturating_add(1)
+    max.checked_add(1)
 }
 
 /// Adds a sound to an effect as PowerPoint writes it: a `p:audio` in the effect's `p:subTnLst`, with a media node
-/// of its own that names the sound's part. `id` is the next free number: the media node's time node takes it.
-fn attach_sound(effect: &mut El, id: &mut u32, sound: &SoundRef) {
+/// of its own that names the sound's part. `id` is the next free number: the media node's time node takes it. `false`
+/// when no number is left, and the effect is then left as it is.
+fn attach_sound(effect: &mut El, id: &mut u32, sound: &SoundRef) -> bool {
+    let Some(next) = id.checked_add(1) else { return false };
     if effect.child(Local("subTnLst")).is_none() {
         effect.push(El::new("p:subTnLst"));
     }
     let time_id = *id;
-    *id = id.saturating_add(1);
+    *id = next;
     let time = El::new("p:cTn").with_attr("id", time_id).with_attr("fill", "hold").with_attr("display", "0");
     let time = time.with_child(El::new("p:stCondLst").with_child(El::new("p:cond").with_attr("delay", "0")));
     let media = El::new("p:cMediaNode").with_child(time);
@@ -786,6 +789,7 @@ fn attach_sound(effect: &mut El, id: &mut u32, sound: &SoundRef) {
     if let Some(list) = effect.child_mut(Local("subTnLst")) {
         list.push(node);
     }
+    true
 }
 
 /// Puts each animation's sound on the effects that play it, and returns the sounds that went on an effect. `of[j]`
@@ -802,11 +806,16 @@ fn sound_on(timing: &mut El, of: &[Vec<usize>], animations: &[Animation], sounds
     if on.is_empty() {
         return played;
     }
-    let mut id = next_time_node(timing);
+    // A timing whose last number is taken is numbered from one first, so the sounds have numbers of their own.
+    if next_time_node(timing).is_none() {
+        count(timing);
+    }
+    let Some(mut id) = next_time_node(timing) else { return played };
     if let Some(nodes) = timing.child_mut(Local("tnLst")) {
         each_effect(nodes, &mut 0, 0, &mut |at, node| {
-            if let Some((media, sound)) = on.get(&at) {
-                attach_sound(node, &mut id, sound);
+            if let Some((media, sound)) = on.get(&at)
+                && attach_sound(node, &mut id, sound)
+            {
                 played.insert(*media);
             }
         });

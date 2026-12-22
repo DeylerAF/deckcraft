@@ -485,3 +485,16 @@ fn a_sound_that_many_effects_play_is_read_once_and_kept_by_every_one() {
         assert_eq!(sounds_of(&saved, n).len(), EFFECTS as usize, "slide {n}");
     }
 }
+
+#[test]
+fn a_sound_on_a_timing_that_uses_the_last_time_node_number_keeps_the_numbers_unique() {
+    // The first effect's last time node is the largest number there is; the two sound nodes come after it.
+    let last = fade(3, 7, 0, "").replace(r#"<p:cTn id="6" dur="500"/>"#, r#"<p:cTn id="4294967295" dur="500"/>"#);
+    let effects = [last, fade(8, 8, 0, &audio_sub(13, "Applause.wav")), fade(14, 7, 0, &audio_sub(19, "Applause.wav"))].concat();
+    let saved = save(&read_file(&with_sound(&effects, "sound1.wav", &wav(1))));
+    let timing = timing_of(&saved, 1);
+    assert_eq!(sounds_of(&saved, 1).len(), 2, "{timing}");
+    let ids: Vec<&str> = timing.split("<p:cTn id=\"").skip(1).filter_map(|rest| rest.split('"').next()).collect();
+    let unique: std::collections::HashSet<&str> = ids.iter().copied().collect();
+    assert_eq!(unique.len(), ids.len(), "time node ids repeat: {ids:?}");
+}
