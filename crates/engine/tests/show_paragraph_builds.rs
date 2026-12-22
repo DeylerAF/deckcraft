@@ -208,11 +208,20 @@ fn paragraph_effects_save_as_powerpoint_writes_them_and_read_back_unchanged() {
         let e2 = effect(ids, body, Some(2), "clickEffect");
         vec![click(ids, &[e0, ep]), click(ids, &[e1]), click(ids, &[e2])]
     });
-    let pres = deckcraft_pptx::import(&bytes).expect("import");
+    let mut pres = deckcraft_pptx::import(&bytes).expect("import");
+    let builds = |xml: &str| -> Vec<String> {
+        let own = format!(r#"spid="{}""#, spid(xml, "Body"));
+        xml.split("<p:bldP ").skip(1).filter(|b| b.starts_with(&own)).map(str::to_string).collect()
+    };
+    // An untouched slide keeps the timing it was read with: one build for Body, as in the file.
     let saved = deckcraft_pptx::export(&pres).expect("export");
-    let xml = slide_xml(&saved);
-    let body = spid(&xml, "Body");
-    let blds: Vec<&str> = xml.split("<p:bldP ").skip(1).filter(|b| b.starts_with(&format!(r#"spid="{body}""#))).collect();
+    assert_eq!(builds(&slide_xml(&saved)).len(), 1, "as it was read");
+    let again = deckcraft_pptx::import(&saved).expect("reimport");
+    assert_eq!(effects(&again), effects(&pres));
+    // A change makes the writer write it.
+    std::sync::Arc::make_mut(&mut pres.slides[0]).animations[0].duration_ms += 100;
+    let saved = deckcraft_pptx::export(&pres).expect("export");
+    let blds = builds(&slide_xml(&saved));
     // ¶0 is its own build (Picture sits between), ¶1 and ¶2 share one.
     assert_eq!(blds.len(), 2, "{blds:?}");
     assert!(blds.iter().all(|b| b.contains(r#"build="p""#) && !b.contains("animBg")), "{blds:?}");
