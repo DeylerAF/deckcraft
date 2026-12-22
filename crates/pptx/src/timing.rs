@@ -529,8 +529,8 @@ fn renamed(now: &[Animation], was: &[Animation]) -> Option<HashMap<u32, u32>> {
     ids.values().all(|id| taken.insert(*id)).then_some(ids)
 }
 
-/// The timing the slide was read with, when it still says what the slide does.
-fn whole(slide: &Slide, kept: &KeptTiming, written: &HashMap<u32, u32>, sounds: &HashMap<MediaId, SoundRef>) -> Option<String> {
+/// The timing the slide was read with, when it still says what the slide does, and the sounds it plays.
+fn whole(slide: &Slide, kept: &KeptTiming, written: &HashMap<u32, u32>, sounds: &HashMap<MediaId, SoundRef>) -> Option<(String, HashSet<MediaId>)> {
     let ids = renamed(&slide.animations, &kept.animations)?;
     let now = |id: u32| ids.get(&id).copied().unwrap_or(id);
     let mut timing = craft_drawingml::xmlx::parse(kept.xml.as_bytes()).ok()?;
@@ -552,8 +552,8 @@ fn whole(slide: &Slide, kept: &KeptTiming, written: &HashMap<u32, u32>, sounds: 
     if lost {
         return None;
     }
-    sound_on(&mut timing, &of, &slide.animations, sounds);
-    Some(timing.to_xml())
+    let played = sound_on(&mut timing, &of, &slide.animations, sounds);
+    Some((timing.to_xml(), played))
 }
 
 /// Does the animation still play what it played? When it starts and how long it takes may have changed.
@@ -788,26 +788,30 @@ fn attach_sound(effect: &mut El, id: &mut u32, sound: &SoundRef) {
     }
 }
 
-/// Puts each animation's sound on the effects that play it. `of[j]` are the effects of animation `j`, numbered as
-/// [`effects_of`] numbers them. An animation with no sound, or one whose sound has no part, gets none.
-fn sound_on(timing: &mut El, of: &[Vec<usize>], animations: &[Animation], sounds: &HashMap<MediaId, SoundRef>) {
-    let mut on: HashMap<usize, &SoundRef> = HashMap::new();
+/// Puts each animation's sound on the effects that play it, and returns the sounds that went on an effect. `of[j]`
+/// are the effects of animation `j`, numbered as [`effects_of`] numbers them. An animation with no sound, one whose
+/// sound has no part, or one that plays no effect, puts nothing anywhere.
+fn sound_on(timing: &mut El, of: &[Vec<usize>], animations: &[Animation], sounds: &HashMap<MediaId, SoundRef>) -> HashSet<MediaId> {
+    let mut on: HashMap<usize, (MediaId, &SoundRef)> = HashMap::new();
     for (animation, effects) in animations.iter().zip(of) {
-        if let Some(sound) = animation.sound.and_then(|m| sounds.get(&m)) {
-            on.extend(effects.iter().map(|&e| (e, sound)));
+        if let Some((media, sound)) = animation.sound.and_then(|m| sounds.get(&m).map(|sound| (m, sound))) {
+            on.extend(effects.iter().map(|&e| (e, (media, sound))));
         }
     }
+    let mut played = HashSet::new();
     if on.is_empty() {
-        return;
+        return played;
     }
     let mut id = next_time_node(timing);
     if let Some(nodes) = timing.child_mut(Local("tnLst")) {
         each_effect(nodes, &mut 0, 0, &mut |at, node| {
-            if let Some(sound) = on.get(&at) {
+            if let Some((media, sound)) = on.get(&at) {
                 attach_sound(node, &mut id, sound);
+                played.insert(*media);
             }
         });
     }
+    played
 }
 
 /// Gives each motion path of a timing written anew the number its effect and option have in PowerPoint. craft-pptx
@@ -835,12 +839,12 @@ fn number_paths(timing: &mut El, of: &[Vec<usize>], animations: &[Animation]) {
     }
 }
 
-/// A written slide with the timing it should have. `written` are the numbers its shapes were written with, and
-/// `sounds` the relationship of each sound the slide plays.
-pub fn restore(xml: &str, slide: &Slide, written: &HashMap<u32, u32>, sounds: &HashMap<MediaId, SoundRef>) -> Option<String> {
+/// A written slide with the timing it should have, and the sounds that timing plays. `written` are the numbers its
+/// shapes were written with, and `sounds` the relationship of each sound the slide plays.
+pub fn restore(xml: &str, slide: &Slide, written: &HashMap<u32, u32>, sounds: &HashMap<MediaId, SoundRef>) -> Option<(String, HashSet<MediaId>)> {
     let place = place(xml)?;
-    let timing = match slide.timing.as_ref().and_then(|kept| whole(slide, kept, written, sounds)) {
-        Some(timing) => timing,
+    let (timing, played) = match slide.timing.as_ref().and_then(|kept| whole(slide, kept, written, sounds)) {
+        Some(done) => done,
         None if place.is_empty() => return None,
         None => {
             let mut timing = craft_drawingml::xmlx::parse(&xml.as_bytes()[place.clone()]).ok()?;
@@ -852,11 +856,11 @@ pub fn restore(xml: &str, slide: &Slide, written: &HashMap<u32, u32>, sounds: &H
                 regrow(&mut timing, slide, kept, &of);
             }
             count(&mut timing);
-            sound_on(&mut timing, &of, &slide.animations, sounds);
-            timing.to_xml()
+            let played = sound_on(&mut timing, &of, &slide.animations, sounds);
+            (timing.to_xml(), played)
         }
     };
-    Some([&xml[..place.start], &timing, &xml[place.end..]].concat())
+    Some(([&xml[..place.start], &timing, &xml[place.end..]].concat(), played))
 }
 
 /// Does a slide have a timing to restore or to mend?

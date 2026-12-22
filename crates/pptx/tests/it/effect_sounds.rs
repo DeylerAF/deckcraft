@@ -391,6 +391,14 @@ fn a_sound_that_is_a_link_leaves_its_effect_silent() {
     assert!(timing_of(&saved, 1).contains(r#"filter="fade""#));
 }
 
+/// The relationships part of a saved slide.
+fn slide_rels(pptx: &[u8], n: usize) -> String {
+    let mut z = zip::ZipArchive::new(Cursor::new(pptx)).expect("zip");
+    let mut xml = String::new();
+    z.by_name(&format!("ppt/slides/_rels/slide{n}.xml.rels")).expect("rels").read_to_string(&mut xml).expect("read");
+    xml
+}
+
 /// A click that moves shape `shape` along `path` with the preset number and subtype the file gives it, from time node
 /// `id` on, with `sub` after its children (a `p:subTnLst`, or nothing). It takes the time nodes `id` to `id + 3`.
 fn motion_click(id: u32, shape: u32, preset: u32, way: u32, path: &str, sub: &str) -> String {
@@ -428,6 +436,26 @@ fn a_sound_on_a_legacy_motion_path_survives_an_edit_of_its_effect() {
     assert!(timing.contains(r#"<p:cond delay="250"/>"#), "{timing}");
     assert!(timing.contains(r#"ptsTypes="AA""#), "{timing}");
     assert!(timing.contains(r#"presetClass="path""#), "{timing}");
+}
+
+#[test]
+fn an_animation_with_a_sound_and_no_effect_writes_no_sound_part() {
+    let mut p = deck(1);
+    let chime = p.add_media("Chime.wav", "audio/wav", wav(9)).expect("media");
+    let slide = Arc::make_mut(&mut p.slides[0]);
+    slide.animations.push(Animation { shape: ShapeId(7), class: AnimClass::Entrance, effect: "fade".into(), ..Default::default() });
+    // Its shape is not on the slide, so the save writes no effect for it.
+    slide.animations.push(Animation {
+        shape: ShapeId(99),
+        class: AnimClass::Entrance,
+        effect: "fade".into(),
+        sound: Some(chime),
+        ..Default::default()
+    });
+    let saved = save(&p);
+    assert!(sounds_of(&saved, 1).is_empty(), "{}", timing_of(&saved, 1));
+    assert!(sound_parts(&saved).is_empty(), "{:?}", sound_parts(&saved));
+    assert!(!slide_rels(&saved, 1).contains("/audio"), "{}", slide_rels(&saved, 1));
 }
 
 #[test]

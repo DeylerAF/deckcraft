@@ -4,7 +4,7 @@
 //! gives each animation the media item of its sound, and the writer adds one part for each sound, however many
 //! effects and slides play it, and relates the slide to it. The timing itself is in [`crate::timing`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use craft_opc::{ContentTypes, LazyPackage, Package};
 use craft_xml::El;
@@ -81,13 +81,16 @@ pub(crate) struct Parts<'a> {
 }
 
 /// What a slide's sounds need in the save, worked out before the slide is written. Nothing of it is kept until the
-/// slide's timing is written with the sounds ([`Parts::commit`]), so a slide that is written without them adds no part.
+/// slide's timing is written ([`Parts::commit`]), and then only the sounds that the timing plays keep their parts and
+/// relationships, so a sound that no effect plays adds nothing.
 #[derive(Default)]
 pub(crate) struct Plan {
     /// The relationship of each sound, for [`timing::restore`].
     pub(crate) sounds: HashMap<MediaId, SoundRef>,
-    /// The slide's relationships part and its new bytes, when a sound was related.
-    rels: Option<(String, Vec<u8>)>,
+    /// The slide's relationships part, and its bytes before this slide's sounds are related.
+    rels: Option<(String, String)>,
+    /// The relationship element of each sound, which the slide's relationships part gets when the timing plays it.
+    related: Vec<(MediaId, String)>,
     /// The parts this slide adds, with their content types and bytes.
     parts: Vec<(String, String, Vec<u8>)>,
     /// The part each sound of this slide was given, by media id.
@@ -126,18 +129,18 @@ impl<'a> Parts<'a> {
             .filter_map(|rel| rel.id.strip_prefix("rId")?.parse::<u32>().ok())
             .max()
             .unwrap_or(0);
-        let mut added = String::new();
         for id in sound_ids(&slide.animations) {
             let Some(item) = self.media.get(&id.0).copied().filter(|item| !item.data.is_empty()) else { continue };
             let Some(part) = self.part(pkg, &mut plan, id.0, item) else { continue };
             last = last.saturating_add(1);
             let rid = format!("rId{last}");
             let target = craft_opc::relative(slide_part, &part);
-            added += &format!(r#"<Relationship Id="{rid}" Type="{}audio" Target="{target}"/>"#, craft_opc::RT_BASE);
+            let element = format!(r#"<Relationship Id="{rid}" Type="{}audio" Target="{target}"/>"#, craft_opc::RT_BASE);
+            plan.related.push((id, element));
             plan.sounds.insert(id, SoundRef { id: rid, name: item.name.clone() });
         }
         if !plan.sounds.is_empty() {
-            plan.rels = Some((rels_part, xml.replacen("</Relationships>", &format!("{added}</Relationships>"), 1).into_bytes()));
+            plan.rels = Some((rels_part, xml));
         }
         plan
     }
@@ -170,13 +173,17 @@ impl<'a> Parts<'a> {
         Some(part)
     }
 
-    /// Keeps the parts and the relationships of a plan in the save, once its slide is written with them.
-    pub(crate) fn commit(&mut self, plan: Plan, patches: &mut HashMap<String, Vec<u8>>) {
-        if let Some((part, xml)) = plan.rels {
-            patches.insert(part, xml);
+    /// Keeps the parts and the relationships of a plan in the save, once its slide is written. Only the sounds that
+    /// the timing plays (`played`) keep one: a sound that no effect plays adds neither a relationship nor a part.
+    pub(crate) fn commit(&mut self, plan: Plan, played: &HashSet<MediaId>, patches: &mut HashMap<String, Vec<u8>>) {
+        let Plan { rels, related, parts, given, .. } = plan;
+        let added: String = related.iter().filter(|(id, _)| played.contains(id)).map(|(_, element)| element.as_str()).collect();
+        if let Some((part, xml)) = rels.filter(|_| !added.is_empty()) {
+            patches.insert(part, xml.replacen("</Relationships>", &format!("{added}</Relationships>"), 1).into_bytes());
         }
-        self.added.extend(plan.parts);
-        self.written.extend(plan.given);
+        let given: Vec<(u32, String)> = given.into_iter().filter(|(id, _)| played.contains(&MediaId(*id))).collect();
+        self.added.extend(parts.into_iter().filter(|(part, _, _)| given.iter().any(|(_, name)| name == part)));
+        self.written.extend(given);
     }
 
     /// The parts added, as the package writer's entries.

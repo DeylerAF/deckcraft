@@ -1066,9 +1066,9 @@ fn patch_exported_slides(p: &Presentation, exported: &craft_pptx::Presentation, 
                     // The sounds join the save only with the timing that plays them: a slide written without it adds no part.
                     let plan = parts.plan(&pkg, &patches, target, slide);
                     let restored = std::str::from_utf8(&patched).ok().and_then(|xml| timing::restore(xml, slide, &written, &plan.sounds));
-                    if let Some(xml) = restored {
+                    if let Some((xml, played)) = restored {
                         patched = xml.into_bytes();
-                        parts.commit(plan, &mut patches);
+                        parts.commit(plan, &played, &mut patches);
                     }
                 }
                 patches.insert(target.to_string(), patched);
