@@ -330,6 +330,7 @@ pub fn amend(slide: &mut Slide, timing: &El) {
         }
         match a.class {
             AnimClass::Path => read_path(a, e.preset, e.way),
+            AnimClass::Emphasis => read_grow(a, e.node),
             _ => read_entrance_exit(a, e),
         }
     }
@@ -361,10 +362,30 @@ fn read_path(a: &mut Animation, preset: u32, way: u32) {
     }
 }
 
+/// A grow or shrink, which PowerPoint gives a scale for each side (`p:animScale/p:by`, 100000 is unchanged). A side
+/// that changes alone is the option, and its scale the amount; when both change, `both` takes the larger change.
+fn read_grow(a: &mut Animation, node: &El) {
+    const UNCHANGED: f64 = 100_000.0;
+    let Some(by) = node.find(Local("animScale")).and_then(|scale| scale.child(Local("by"))) else { return };
+    let (Some(x), Some(y)) = (by.attr_local("x").and_then(value::to_f64), by.attr_local("y").and_then(value::to_f64)) else {
+        return;
+    };
+    let (dx, dy) = ((x - UNCHANGED).abs(), (y - UNCHANGED).abs());
+    let (option, scale) = match (dx > 0.0, dy > 0.0) {
+        (true, false) => ("horz", x),
+        (false, true) => ("vert", y),
+        (true, true) if dy > dx => ("both", y),
+        _ => ("both", x),
+    };
+    a.option = option.into();
+    a.amount = Some(scale / UNCHANGED);
+}
+
 /// Whether craft-pptx reads a preset as something other than PowerPoint means, so that amend corrects it.
 fn misread(class: AnimClass, preset: u32, way: u32) -> bool {
     match class {
         AnimClass::Path => path_of_number(preset, way).is_some(),
+        AnimClass::Emphasis => preset == 6,
         _ => matches!(preset, 13 | 16 | 42 | 47),
     }
 }

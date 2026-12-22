@@ -1,4 +1,5 @@
-//! Motion paths are read as the effects their numbers say, and written with the numbers PowerPoint has for them.
+//! Motion paths and grow or shrink are read as the effects their numbers and scales mean, and written with the numbers
+//! PowerPoint has for them.
 
 use std::io::{Cursor, Read, Write};
 use std::sync::Arc;
@@ -104,6 +105,13 @@ fn motion(preset: u32, way: u32, path: &str) -> String {
     )
 }
 
+/// A grow or shrink, which PowerPoint scales by `x` and `y` (100000 is unchanged).
+fn grow(x: u32, y: u32) -> String {
+    format!(
+        r#"<p:cTn id="5" presetID="6" presetClass="emph" presetSubtype="0" fill="hold" nodeType="clickEffect"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst><p:animScale><p:cBhvr><p:cTn id="6" dur="2000" fill="hold"/><p:tgtEl><p:spTgt spid="7"/></p:tgtEl></p:cBhvr><p:by x="{x}" y="{y}"/></p:animScale></p:childTnLst></p:cTn>"#
+    )
+}
+
 /// The presetID and presetSubtype of the motion path that `xml` writes.
 fn numbers_of(xml: &str) -> (String, String) {
     let node = xml.split("<p:cTn ").find(|node| node.contains(r#"presetClass="path""#)).expect("a motion path");
@@ -196,4 +204,32 @@ fn a_custom_path_keeps_its_number() {
     assert_eq!((a.effect.as_str(), a.preset_id, a.path.as_deref()), ("customPath", Some(36), Some(path)));
     Arc::make_mut(&mut p.slides[0]).animations[0].delay_ms = 250;
     assert_eq!(numbers_of(&timing_xml(&deckcraft_pptx::export(&p).expect("export"))), ("36".to_string(), "0".to_string()));
+}
+
+#[test]
+fn a_grow_is_read_by_the_side_that_changes() {
+    for (x, y, option, amount) in
+        [(200_000, 100_000, "horz", 2.0), (100_000, 150_000, "vert", 1.5), (130_000, 130_000, "both", 1.3), (120_000, 160_000, "both", 1.6)]
+    {
+        let p = read(&timing(&grow(x, y)));
+        let a = &p.slides[0].animations[0];
+        assert_eq!((a.effect.as_str(), a.option.as_str()), ("growShrink", option), "{x} {y}");
+        assert!((a.amount.unwrap_or(0.0) - amount).abs() < 1e-9, "{x} {y}: {:?}", a.amount);
+    }
+}
+
+#[test]
+fn a_grow_is_written_on_the_side_it_changes_and_read_back_the_same() {
+    for option in ["horz", "vert", "both"] {
+        let bytes = added("growShrink", option);
+        let xml = timing_xml(&bytes);
+        let (x, y) = match option {
+            "horz" => (150_000, 100_000),
+            "vert" => (100_000, 150_000),
+            _ => (150_000, 150_000),
+        };
+        assert!(xml.contains(&format!(r#"<p:by x="{x}" y="{y}"/>"#)), "{option}\n{xml}");
+        let a = &deckcraft_pptx::import(&bytes).expect("import").slides[0].animations[0];
+        assert_eq!((a.option.as_str(), a.amount), (option, Some(1.5)), "{option}");
+    }
 }
