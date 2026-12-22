@@ -162,10 +162,11 @@ impl<'a> Parts<'a> {
         let part = match existing {
             Some(part) => part,
             None => {
-                let ext = sound_extension(&item.name);
+                let content = sound_type(&item.name, &item.content_type, data);
+                let ext = sound_extension(&item.name, &content);
                 let taken = |name: &str| self.added.iter().chain(&plan.parts).any(|(added, _, _)| added == name);
                 let part = (1..=u32::MAX).map(|k| format!("ppt/media/media{k}.{ext}")).find(|name| pkg.get(name).is_none() && !taken(name))?;
-                plan.parts.push((part.clone(), sound_type(&ext, &item.content_type), data.to_vec()));
+                plan.parts.push((part.clone(), content, data.to_vec()));
                 part
             }
         };
@@ -223,34 +224,95 @@ fn extension(part: &str) -> &str {
     part.rsplit_once('.').map_or("", |(_, ext)| ext)
 }
 
-/// The extension a sound's part gets: its file name's when that is short and alphanumeric, else `wav`.
-fn sound_extension(name: &str) -> String {
+/// The extension of a file name when it is short and alphanumeric, in lower case.
+fn name_extension(name: &str) -> Option<String> {
     let ext = extension(name);
-    if !ext.is_empty() && ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric()) { ext.to_ascii_lowercase() } else { "wav".into() }
+    (!ext.is_empty() && ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric())).then(|| ext.to_ascii_lowercase())
 }
 
-/// The content type of a sound part: `audio/wav` for WAV as PowerPoint writes it, else the one the package declared
-/// when it is a plain media type, else the type of its extension.
-fn sound_type(ext: &str, declared: &str) -> String {
-    let plain = !declared.is_empty() && declared.contains('/') && declared.chars().all(|c| c.is_ascii_alphanumeric() || "/+.-".contains(c));
-    if ext.eq_ignore_ascii_case("wav") {
-        "audio/wav".into()
-    } else if plain {
-        declared.to_string()
-    } else {
-        audio_type(ext).to_string()
+/// The extension a sound's part gets: the one of its content type when PowerPoint's sound types have it, else the one
+/// of its file name, else `wav`, the format PowerPoint writes sounds in.
+fn sound_extension(name: &str, content: &str) -> String {
+    extension_of(content).map(str::to_string).or_else(|| name_extension(name)).unwrap_or_else(|| "wav".into())
+}
+
+/// The content type of a sound part: the audio type it declares or its bytes show (see [`audio_kind`]), else the type
+/// of its file name's extension, which is `application/octet-stream` for a name without one.
+fn sound_type(name: &str, declared: &str, data: &[u8]) -> String {
+    audio_kind(declared, data).unwrap_or_else(|| audio_type(name_extension(name).as_deref().unwrap_or("")).to_string())
+}
+
+/// The audio type of a sound: the declared one when it is a plain audio type, else the one its bytes show. `None` when
+/// neither tells, so a sound is not labelled WAV just because nothing else is known about it.
+fn audio_kind(declared: &str, data: &[u8]) -> Option<String> {
+    let plain = declared.starts_with("audio/") && declared.chars().all(|c| c.is_ascii_alphanumeric() || "/+.-".contains(c));
+    if plain { Some(declared.to_string()) } else { sniff_audio(data).map(str::to_string) }
+}
+
+/// The audio type that the first bytes of a sound show: WAVE, MP3 (an ID3 tag or an MPEG layer 3 frame), Ogg or FLAC.
+fn sniff_audio(data: &[u8]) -> Option<&'static str> {
+    match data {
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'A', b'V', b'E', ..] => Some("audio/wav"),
+        [b'I', b'D', b'3', ..] => Some("audio/mpeg"),
+        // An MPEG audio frame starts with eleven set bits; the layer bits of the second byte say layer 3 (01). AAC's
+        // ADTS headers have other layer bits, so they are not taken for MP3.
+        [0xFF, second, ..] if (second & 0xE6) == 0xE2 => Some("audio/mpeg"),
+        [b'O', b'g', b'g', b'S', ..] => Some("audio/ogg"),
+        [b'f', b'L', b'a', b'C', ..] => Some("audio/flac"),
+        _ => None,
     }
 }
 
+/// The sound types PowerPoint plays, each with its extension and content type.
+const SOUND_TYPES: [(&str, &str); 6] =
+    [("wav", "audio/wav"), ("mp3", "audio/mpeg"), ("m4a", "audio/mp4"), ("ogg", "audio/ogg"), ("wma", "audio/x-ms-wma"), ("flac", "audio/flac")];
+
 /// The content type of a sound by its extension.
 fn audio_type(ext: &str) -> &'static str {
-    match ext.to_ascii_lowercase().as_str() {
-        "wav" => "audio/wav",
-        "mp3" => "audio/mpeg",
-        "m4a" => "audio/mp4",
-        "ogg" => "audio/ogg",
-        "wma" => "audio/x-ms-wma",
-        "flac" => "audio/flac",
-        _ => "application/octet-stream",
+    SOUND_TYPES.iter().find(|&&(known, _)| known.eq_ignore_ascii_case(ext)).map_or("application/octet-stream", |&(_, content)| content)
+}
+
+/// The extension of a sound type that PowerPoint plays, when it has one.
+fn extension_of(content: &str) -> Option<&'static str> {
+    SOUND_TYPES.iter().find(|&&(_, known)| known.eq_ignore_ascii_case(content)).map(|&(ext, _)| ext)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{audio_kind, sniff_audio, sound_extension, sound_type};
+
+    #[test]
+    fn the_bytes_of_a_sound_show_its_type() {
+        assert_eq!(sniff_audio(b"RIFF\x24\0\0\0WAVEfmt "), Some("audio/wav"));
+        assert_eq!(sniff_audio(b"RIFF\x24\0\0\0AVI LIST"), None, "a RIFF file that is not WAVE");
+        assert_eq!(sniff_audio(b"ID3\x03\0"), Some("audio/mpeg"));
+        assert_eq!(sniff_audio(&[0xFF, 0xFB, 0x90]), Some("audio/mpeg"), "an MPEG layer 3 frame");
+        assert_eq!(sniff_audio(&[0xFF, 0xF1, 0x50]), None, "an AAC ADTS frame is not MP3");
+        assert_eq!(sniff_audio(b"OggS\0"), Some("audio/ogg"));
+        assert_eq!(sniff_audio(b"fLaC\0"), Some("audio/flac"));
+        assert_eq!(sniff_audio(&[0xFF]), None);
+        assert_eq!(sniff_audio(b""), None);
+    }
+
+    #[test]
+    fn a_declared_audio_type_comes_before_the_bytes() {
+        assert_eq!(audio_kind("audio/mpeg", b"RIFF\x24\0\0\0WAVE"), Some("audio/mpeg".into()));
+        assert_eq!(audio_kind("application/octet-stream", b"ID3\x03"), Some("audio/mpeg".into()));
+        assert_eq!(audio_kind("", b"junk"), None);
+    }
+
+    #[test]
+    fn a_sound_takes_its_extension_from_its_type_when_its_name_has_none() {
+        assert_eq!(sound_extension("Music", "audio/mpeg"), "mp3");
+        assert_eq!(sound_extension("Music", "audio/mp4"), "m4a");
+        assert_eq!(sound_extension("Music.ogg", "application/octet-stream"), "ogg", "the name's extension when the type has none");
+        assert_eq!(sound_extension("Music", "audio/x-unknown"), "wav");
+    }
+
+    #[test]
+    fn a_sound_nothing_identifies_keeps_the_type_of_its_name() {
+        assert_eq!(sound_type("Clip.wav", "", b"junk"), "audio/wav");
+        assert_eq!(sound_type("Clip", "", b"junk"), "application/octet-stream");
+        assert_eq!(sound_type("Clip", "", b"ID3\x03"), "audio/mpeg");
     }
 }

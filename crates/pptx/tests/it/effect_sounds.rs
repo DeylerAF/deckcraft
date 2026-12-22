@@ -33,6 +33,13 @@ fn wav(seed: u16) -> Vec<u8> {
     out
 }
 
+/// An MP3 stream that depends on `seed`: an ID3 tag, then bytes that stand for its frames.
+fn mp3(seed: u8) -> Vec<u8> {
+    let mut out = b"ID3\x03\x00\x00\x00\x00\x00\x00".to_vec();
+    out.extend((0..160u8).map(|i| i.wrapping_mul(31).wrapping_add(seed)));
+    out
+}
+
 /// A deck of `slides` slides, each with the shapes 7 and 8.
 fn deck(slides: usize) -> Presentation {
     let mut p = defaults::new_presentation(None);
@@ -52,8 +59,14 @@ struct Slide {
     rels: String,
 }
 
-/// A file with `slides` as its slides and `parts` as sound parts (name and bytes), each declared as audio.
+/// A file with `slides` as its slides and `parts` as sound parts (name and bytes), each declared as WAV audio.
 fn file(slides: &[Slide], parts: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let typed: Vec<(&str, &str, Vec<u8>)> = parts.iter().map(|(part, bytes)| (*part, "audio/wav", bytes.clone())).collect();
+    file_typed(slides, &typed)
+}
+
+/// A file like [`file`], whose sound parts are declared with the content types given (part, type and bytes).
+fn file_typed(slides: &[Slide], parts: &[(&str, &str, Vec<u8>)]) -> Vec<u8> {
     let base = deckcraft_pptx::export(&deck(slides.len())).expect("export");
     let mut z = zip::ZipArchive::new(Cursor::new(base)).expect("zip");
     let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -71,13 +84,14 @@ fn file(slides: &[Slide], parts: &[(&str, Vec<u8>)]) -> Vec<u8> {
             }
         }
         if name == "[Content_Types].xml" {
-            let overrides: String = parts.iter().map(|(part, _)| format!(r#"<Override PartName="/{part}" ContentType="audio/wav"/>"#)).collect();
+            let overrides: String =
+                parts.iter().map(|(part, content, _)| format!(r#"<Override PartName="/{part}" ContentType="{content}"/>"#)).collect();
             data = String::from_utf8(data).unwrap_or_default().replace("</Types>", &format!("{overrides}</Types>")).into_bytes();
         }
         out.start_file(name, zip::write::SimpleFileOptions::default()).expect("start");
         out.write_all(&data).expect("write");
     }
-    for (part, bytes) in parts {
+    for (part, _, bytes) in parts {
         out.start_file(*part, zip::write::SimpleFileOptions::default()).expect("start");
         out.write_all(bytes).expect("write");
     }
@@ -168,6 +182,13 @@ fn sounds_of(pptx: &[u8], n: usize) -> Vec<(String, String)> {
 fn part_bytes(pptx: &[u8], part: &str) -> Vec<u8> {
     let pkg = craft_opc::Package::open(pptx, &craft_pptx::LIMITS).expect("package");
     pkg.get(part).expect("the part").to_vec()
+}
+
+/// The content type that the package declares for a part.
+fn content_type_of(pptx: &[u8], part: &str) -> Option<String> {
+    let pkg = craft_opc::Package::open(pptx, &craft_pptx::LIMITS).expect("package");
+    let types = pkg.content_types();
+    types.of(part).map(str::to_string)
 }
 
 /// One slide whose only effect plays the sound `sound_file`, with the bytes `data`.
@@ -348,6 +369,56 @@ fn a_flac_sound_is_written_as_wav_like_a_transition_sound() {
     assert_eq!(sounds.len(), 1, "{}", timing_of(&saved, 1));
     assert_eq!((sounds[0].0.as_str(), sounds[0].1.as_str()), ("Tone.wav", "ppt/media/media1.wav"));
     assert_eq!(&part_bytes(&saved, &sounds[0].1)[..4], b"RIFF");
+}
+
+/// An entrance fade of shape 7 that plays `sound`.
+fn plays(sound: deckcraft_model::MediaId) -> Animation {
+    Animation { shape: ShapeId(7), class: AnimClass::Entrance, effect: "fade".into(), sound: Some(sound), ..Default::default() }
+}
+
+#[test]
+fn an_mp3_sound_without_a_file_extension_is_saved_as_mp3() {
+    // The name has no extension, so the part takes its extension and its type from the MP3 the sound is.
+    let mut p = deck(1);
+    let music = p.add_media("Music", "audio/mpeg", mp3(1)).expect("media");
+    Arc::make_mut(&mut p.slides[0]).animations.push(plays(music));
+    let saved = save(&p);
+    let sounds = sounds_of(&saved, 1);
+    assert_eq!(sounds.len(), 1, "{}", timing_of(&saved, 1));
+    assert_eq!((sounds[0].0.as_str(), sounds[0].1.as_str()), ("Music", "ppt/media/media1.mp3"));
+    assert_eq!(content_type_of(&saved, &sounds[0].1).as_deref(), Some("audio/mpeg"));
+    assert_eq!(part_bytes(&saved, &sounds[0].1), mp3(1));
+}
+
+#[test]
+fn an_mp3_sound_read_from_a_file_keeps_its_type_when_its_name_has_no_extension() {
+    let slide = Slide { timing: timing(&fade(3, 7, 0, &audio_sub(7, "Music"))), rels: sound_rel("sound1.mp3") };
+    let bytes = file_typed(&[slide], &[("ppt/media/sound1.mp3", "audio/mpeg", mp3(2))]);
+    let p = read_file(&bytes);
+    let media = sound_of(&p, 0).expect("the effect has its sound");
+    assert_eq!((media.name.as_str(), media.content_type.as_str()), ("Music", "audio/mpeg"));
+    let saved = save(&p);
+    let sounds = sounds_of(&saved, 1);
+    assert_eq!(sounds.len(), 1, "{}", timing_of(&saved, 1));
+    assert_eq!((sounds[0].0.as_str(), sounds[0].1.as_str()), ("Music", "ppt/media/media1.mp3"));
+    assert_eq!(content_type_of(&saved, &sounds[0].1).as_deref(), Some("audio/mpeg"));
+    assert_eq!(part_bytes(&saved, &sounds[0].1), mp3(2));
+}
+
+#[test]
+fn a_sound_without_a_declared_type_or_extension_takes_its_type_from_its_bytes() {
+    for (bytes, ext, content) in [(mp3(3), "mp3", "audio/mpeg"), (wav(3), "wav", "audio/wav")] {
+        let mut p = deck(1);
+        let clip = p.add_media("Clip", "", bytes.clone()).expect("media");
+        Arc::make_mut(&mut p.slides[0]).animations.push(plays(clip));
+        let saved = save(&p);
+        let sounds = sounds_of(&saved, 1);
+        let part = format!("ppt/media/media1.{ext}");
+        assert_eq!(sounds.len(), 1, "{ext}: {}", timing_of(&saved, 1));
+        assert_eq!((sounds[0].0.as_str(), sounds[0].1.as_str()), ("Clip", part.as_str()), "{ext}");
+        assert_eq!(content_type_of(&saved, &part).as_deref(), Some(content), "{ext}");
+        assert_eq!(part_bytes(&saved, &part), bytes, "{ext}");
+    }
 }
 
 #[test]
