@@ -379,3 +379,54 @@ fn clocks_and_pointers_with_hostile_numbers_are_harmless() {
     ];
     assert_eq!(r.show.target(&r.pres, &tl, &bad, &|_| true), None);
 }
+
+/// A turn that repeats until the next click.
+fn endless(shape: u32, trigger: Option<u32>) -> Animation {
+    Animation {
+        shape: ShapeId(shape),
+        class: AnimClass::Emphasis,
+        effect: "spin".into(),
+        duration_ms: 1000,
+        repeat: u32::MAX,
+        trigger: trigger.map(ShapeId),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_click_that_ends_an_endless_step_goes_on_as_well() {
+    let fade = Animation { shape: ShapeId(2), class: AnimClass::Entrance, effect: "fade".into(), duration_ms: 500, ..Default::default() };
+    let pres = Presentation {
+        slides: vec![slide(1000, vec![shape(1), shape(2)], vec![endless(1, None), fade, endless(1, None)], true), slide(1001, vec![], vec![], true)],
+        ..Default::default()
+    };
+    let mut s = ShowState::new(&pres);
+    assert!(ShowState::timeline(&pres, 0).step_is_endless(0) && !ShowState::timeline(&pres, 0).step_is_endless(1));
+    assert_eq!(s.next(&pres), ShowAction::PlayStep(0));
+    // The first click ends the turning and starts the fade; the one after it only finishes the fade.
+    assert_eq!(s.next(&pres), ShowAction::PlayStep(1));
+    assert_eq!(s.next(&pres), ShowAction::FinishStep(1));
+    // Nothing comes after the last one on this slide, so the click shows the next slide.
+    assert_eq!(s.next(&pres), ShowAction::PlayStep(2));
+    assert_eq!(s.next(&pres), ShowAction::Slide(1));
+}
+
+#[test]
+fn an_endless_triggered_effect_goes_on_until_the_next_click() {
+    let s1 = slide(1000, vec![shape(1)], vec![endless(1, Some(1))], true);
+    let pres = Presentation { slides: vec![s1, slide(1001, vec![], vec![], true)], ..Default::default() };
+    let mut r = Run::new(pres, vec![vec![hit(1, None)], vec![]]);
+    assert_eq!(r.click(), Click::Animated);
+    r.wait(7.25);
+    assert!(r.show.trigger_playing());
+    let turned = r.show.anim_state(&r.tl(), ShapeId(1), 0.0).rotate;
+    assert!((turned - 90.0).abs() < 1.0, "{turned}");
+    // A click on the shape itself ends it, and so does going on.
+    assert_eq!(r.click(), Click::Animated);
+    assert!(!r.show.trigger_playing());
+    r.click();
+    assert!(r.show.trigger_playing());
+    assert_eq!(r.show.next(&r.pres), ShowAction::Slide(1));
+    assert_eq!(r.show.prev(&r.pres), ShowAction::Slide(0));
+    assert!(!r.show.trigger_playing());
+}

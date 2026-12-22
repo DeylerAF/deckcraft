@@ -144,7 +144,7 @@ impl ShowState {
         for t in run.triggers.iter_mut() {
             let Some(e) = t.elapsed else { continue };
             let e = finite_or_zero(e) + dt;
-            if e >= tl.trigger_step_duration(t.shape, t.done) {
+            if e >= tl.trigger_step_duration(t.shape, t.done) && !tl.trigger_step_is_endless(t.shape, t.done) {
                 t.done += 1;
                 t.elapsed = None;
                 changed = true;
@@ -153,6 +153,17 @@ impl ShowState {
             }
         }
         if changed { Click::Animated } else { Click::None }
+    }
+
+    /// Ends the triggered effects that repeat until the next click.
+    pub(crate) fn end_endless_triggers(&mut self, tl: &Timeline) {
+        let Some(run) = self.runs.get_mut(&self.slide) else { return };
+        for t in run.triggers.iter_mut() {
+            if t.elapsed.is_some() && tl.trigger_step_is_endless(t.shape, t.done) {
+                t.done += 1;
+                t.elapsed = None;
+            }
+        }
     }
 
     /// Index of the topmost shape a click lands on: the front-most one under the pointer that is

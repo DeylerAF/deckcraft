@@ -269,6 +269,7 @@ fn repeat_and_auto_reverse_extend_duration() {
     assert!((tl.step_duration(0) - 1.0).abs() < 1e-9);
     let s = tl.state(ShapeId(2), None, 0, 10.5);
     assert!(s.rotate > 0.0 && s.rotate < 360.0);
+    assert!(tl.step_is_endless(0) && !tl.step_is_endless(1));
 }
 
 #[test]

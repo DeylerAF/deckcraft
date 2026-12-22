@@ -74,6 +74,8 @@ pub struct StepStamp {
 struct StepInfo {
     auto: bool,
     duration: f64,
+    /// An effect of the step repeats until the next click.
+    endless: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -305,18 +307,18 @@ impl Timeline {
                     let mode = if first_of_seq && matches!(seq, Sequence::Trigger(_)) { AnimStart::OnClick } else { mode };
                     match mode {
                         AnimStart::OnClick => {
-                            steps.push(StepInfo { auto: false, duration: 0.0 });
+                            steps.push(StepInfo { auto: false, duration: 0.0, endless: false });
                             group_begin = 0.0;
                             max_end = 0.0;
                         }
                         AnimStart::WithPrevious => {
                             if first_of_seq {
-                                steps.push(StepInfo { auto: true, duration: 0.0 });
+                                steps.push(StepInfo { auto: true, duration: 0.0, endless: false });
                             }
                         }
                         AnimStart::AfterPrevious => {
                             if first_of_seq {
-                                steps.push(StepInfo { auto: true, duration: 0.0 });
+                                steps.push(StepInfo { auto: true, duration: 0.0, endless: false });
                             }
                             group_begin = max_end;
                         }
@@ -332,6 +334,7 @@ impl Timeline {
                         // Media plays on by itself once started: it holds back an After Previous
                         // effect (`max_end`), but not the next click (#116).
                         s.duration = s.duration.max(if a.class == AnimClass::Media { start } else { end });
+                        s.endless |= until_next_click && a.class != AnimClass::Media;
                     }
                     tl.effects.push(Effect {
                         timing: EffectTiming {
@@ -392,6 +395,13 @@ impl Timeline {
         self.main.get(i).map(|s| s.duration).unwrap_or(0.0)
     }
 
+    /// Does an effect of main step `i` repeat until the next click? The duration of the step then
+    /// counts one round of it. The step goes on after that until a click, which ends it and does
+    /// what it would have done without it.
+    pub fn step_is_endless(&self, i: usize) -> bool {
+        self.main.get(i).is_some_and(|s| s.endless)
+    }
+
     /// Media effects (Play, Pause, Stop) of main step `step` that start after `from` and by `to`
     /// seconds into it, in order: what a show running the step from `from` to `to` sets off.
     pub fn media_cues(&self, step: usize, from: f64, to: f64) -> Vec<EffectTiming> {
@@ -446,6 +456,11 @@ impl Timeline {
 
     pub fn trigger_step_duration(&self, trigger: ShapeId, i: usize) -> f64 {
         self.triggers.iter().find(|(s, _)| *s == trigger).and_then(|(_, v)| v.get(i)).map(|s| s.duration).unwrap_or(0.0)
+    }
+
+    /// Like [`Timeline::step_is_endless`], for a step of the sequence `trigger` starts.
+    pub fn trigger_step_is_endless(&self, trigger: ShapeId, i: usize) -> bool {
+        self.triggers.iter().find(|(s, _)| *s == trigger).and_then(|(_, v)| v.get(i)).is_some_and(|s| s.endless)
     }
 
     /// All effect timings in sequence order.

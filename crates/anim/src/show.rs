@@ -287,6 +287,7 @@ impl ShowState {
     }
 
     /// Click / → / Space: finish the playing step, else play the next step, else go to the next slide.
+    /// Effects that repeat until the next click end with it, and it goes on to what is next as well.
     pub fn next(&mut self, pres: &Presentation) -> ShowAction {
         if pres.slides.is_empty() {
             self.ended = true;
@@ -295,8 +296,14 @@ impl ShowState {
         if self.ended {
             return ShowAction::Exit;
         }
+        let tl = ShowState::timeline(pres, self.slide);
+        self.end_endless_triggers(&tl);
         if self.playing {
-            return self.step_done(pres);
+            let endless = tl.step_is_endless(self.step);
+            let done = self.step_done(pres);
+            if !endless {
+                return done;
+            }
         }
         let steps = ShowState::steps(pres, self.slide);
         if self.step < steps {
