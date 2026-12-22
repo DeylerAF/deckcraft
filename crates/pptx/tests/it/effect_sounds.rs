@@ -390,3 +390,42 @@ fn a_sound_that_is_a_link_leaves_its_effect_silent() {
     assert!(sound_parts(&saved).is_empty());
     assert!(timing_of(&saved, 1).contains(r#"filter="fade""#));
 }
+
+/// A click that moves shape `shape` along `path` with the preset number and subtype the file gives it, from time node
+/// `id` on, with `sub` after its children (a `p:subTnLst`, or nothing). It takes the time nodes `id` to `id + 3`.
+fn motion_click(id: u32, shape: u32, preset: u32, way: u32, path: &str, sub: &str) -> String {
+    format!(
+        r#"<p:par><p:cTn id="{id}" fill="hold"><p:stCondLst><p:cond delay="indefinite"/></p:stCondLst><p:childTnLst><p:par><p:cTn id="{}" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst><p:par><p:cTn id="{}" presetID="{preset}" presetClass="path" presetSubtype="{way}" fill="hold" grpId="0" nodeType="clickEffect"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst><p:animMotion origin="layout" path="{path}" pathEditMode="relative" ptsTypes=""><p:cBhvr><p:cTn id="{}" dur="2000" fill="hold"/><p:tgtEl><p:spTgt spid="{shape}"/></p:tgtEl><p:attrNameLst><p:attrName>ppt_x</p:attrName><p:attrName>ppt_y</p:attrName></p:attrNameLst></p:cBhvr></p:animMotion></p:childTnLst>{sub}</p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par>"#,
+        id + 1,
+        id + 2,
+        id + 3
+    )
+}
+
+#[test]
+fn a_sound_on_a_motion_path_is_kept_with_each_number_a_path_has() {
+    // PowerPoint's own numbers, and craft-pptx's legacy ones: one number for lines, arcs and turns, the direction in the
+    // subtype. 36 is a custom path, which keeps its number.
+    for (preset, way) in [(42, 0), (63, 0), (37, 0), (50, 0), (64, 4), (64, 1), (64, 2), (64, 8), (37, 4), (43, 4), (43, 1), (43, 2), (36, 0)] {
+        let effects = motion_click(3, 7, preset, way, "M 0 0 L 0.3 -0.5 E", &audio_sub(7, "Applause.wav"));
+        let saved = save(&read_file(&with_sound(&effects, "sound1.wav", &wav(1))));
+        let sounds = sounds_of(&saved, 1);
+        assert_eq!(sounds.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), vec!["Applause.wav"], "{preset} {way}\n{}", timing_of(&saved, 1));
+        assert_eq!(sound_parts(&saved).len(), 1, "{preset} {way}: {:?}", sound_parts(&saved));
+        assert_eq!(part_bytes(&saved, &sounds[0].1), wav(1), "{preset} {way}");
+    }
+}
+
+#[test]
+fn a_sound_on_a_legacy_motion_path_survives_an_edit_of_its_effect() {
+    // `ptsTypes` is a value the file has and the model does not, so it shows that the kept effect itself is written.
+    let effects = motion_click(3, 7, 64, 4, "M 0 0 L 0.3 -0.5 E", &audio_sub(7, "Applause.wav")).replace(r#"ptsTypes="""#, r#"ptsTypes="AA""#);
+    let mut p = read_file(&with_sound(&effects, "sound1.wav", &wav(1)));
+    Arc::make_mut(&mut p.slides[0]).animations[0].delay_ms = 250;
+    let saved = save(&p);
+    let timing = timing_of(&saved, 1);
+    assert_eq!(sounds_of(&saved, 1).len(), 1, "{timing}");
+    assert!(timing.contains(r#"<p:cond delay="250"/>"#), "{timing}");
+    assert!(timing.contains(r#"ptsTypes="AA""#), "{timing}");
+    assert!(timing.contains(r#"presetClass="path""#), "{timing}");
+}

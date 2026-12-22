@@ -242,6 +242,13 @@ fn path_of_number(preset: u32, way: u32) -> Option<(&'static str, &'static str)>
     })
 }
 
+/// The number PowerPoint has for the motion path that a number and subtype say, when it has one of its own. A turn to
+/// the right or the left and a custom path have none.
+fn own_path_number(preset: u32, way: u32) -> Option<u32> {
+    let (effect, option) = path_of_number(preset, way)?;
+    path_number(effect, option)
+}
+
 /// Writes a motion path with the number PowerPoint has for its direction, and subtype 0. A path without a number of
 /// its own, a turn to the right or the left or a custom path, keeps its number and subtype.
 fn mend_path(node: &mut El) {
@@ -250,10 +257,19 @@ fn mend_path(node: &mut El) {
     }
     let Some(preset) = number(node, "presetID") else { return };
     let way = number(node, "presetSubtype").unwrap_or(0);
-    let Some((effect, option)) = path_of_number(preset, way) else { return };
-    if let Some(own) = path_number(effect, option) {
+    if let Some(own) = own_path_number(preset, way) {
         node.set_attr("presetID", own);
         node.set_attr("presetSubtype", 0);
+    }
+}
+
+/// The animation as its kept timing has its effect: [`mend_path`] writes a motion path with its own number and subtype
+/// 0, while the model keeps the number the file gives. Kept effects are paired with the animations as they are here.
+fn as_kept(a: &Animation) -> Animation {
+    let own = a.preset_id.filter(|_| a.class == AnimClass::Path).and_then(|preset| own_path_number(preset, a.preset_subtype.unwrap_or(0)));
+    match own {
+        Some(own) => Animation { preset_id: Some(own), preset_subtype: Some(0), ..a.clone() },
+        None => a.clone(),
     }
 }
 
@@ -522,7 +538,8 @@ fn whole(slide: &Slide, kept: &KeptTiming, written: &HashMap<u32, u32>, sounds: 
         return None;
     }
     // The effects of each animation as they were read, before the shapes are renumbered.
-    let of = pair(&effects_of(&timing), &kept.animations, |id| Some(id.0), true);
+    let kept_numbers: Vec<Animation> = kept.animations.iter().map(as_kept).collect();
+    let of = pair(&effects_of(&timing), &kept_numbers, |id| Some(id.0), true);
     let mut lost = false;
     walk_mut(&mut timing, 0, &mut |e| {
         if let Some(id) = number(e, "spid") {
@@ -664,7 +681,8 @@ fn build_of<'a>(timing: &'a El, shape: u32, group: &str) -> Option<&'a El> {
 fn regrow(made: &mut El, slide: &Slide, kept: &KeptTiming, of: &[Vec<usize>]) {
     let Ok(old) = craft_drawingml::xmlx::parse(kept.xml.as_bytes()) else { return };
     let before = effects_of(&old);
-    let of_before = pair(&before, &kept.animations, |id| Some(id.0), true);
+    let kept_numbers: Vec<Animation> = kept.animations.iter().map(as_kept).collect();
+    let of_before = pair(&before, &kept_numbers, |id| Some(id.0), true);
     let mut plan: HashMap<usize, El> = HashMap::new();
     let mut builds: Vec<El> = vec![];
     {
