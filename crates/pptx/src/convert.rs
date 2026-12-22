@@ -1991,6 +1991,7 @@ fn slide_from(s: craft_pptx::Slide) -> deckcraft_model::Slide {
         show_master_shapes: s.show_master_shapes,
         transition: s.transition.map(transition_from),
         animations: s.animations.into_iter().map(animation_from).collect(),
+        timing: None,
         notes: text_body_from(s.notes),
         has_notes_slide: s.has_notes_slide,
         comments: s.comments.into_iter().map(comment_from).collect(),

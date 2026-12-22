@@ -634,6 +634,9 @@ pub struct Slide {
     pub show_master_shapes: bool,
     pub transition: Option<Transition>,
     pub animations: Vec<Animation>,
+    /// What the file says the animations play, for the ones that stay as they were read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timing: Option<std::sync::Arc<anim::KeptTiming>>,
     /// Speaker notes.
     pub notes: TextBody,
     /// Whether the slide has an associated notes slide even if its text is empty.
@@ -664,6 +667,7 @@ impl Default for Slide {
             show_master_shapes: true,
             transition: None,
             animations: vec![],
+            timing: None,
             notes: TextBody::default(),
             has_notes_slide: false,
             comments: vec![],

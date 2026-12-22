@@ -10,6 +10,7 @@
 mod audio;
 mod cfb;
 mod convert;
+mod timing;
 mod xml;
 
 pub use craft_pptx::MAX_TAG_BYTES;
@@ -529,7 +530,8 @@ fn post_import_timing(bytes: &[u8], pres: &mut Presentation) {
     let need_builds = has_unfolded_paragraph_builds(pres);
     let need_media = pres.slides.iter().any(|s| has_media_shapes(&s.shapes));
     let need_ole = pres.slides.iter().any(|s| has_unpreviewed_ole_shapes(&s.shapes));
-    if !need_builds && !need_media && !need_ole {
+    let need_timing = pres.slides.iter().any(|s| !s.animations.is_empty());
+    if !need_builds && !need_media && !need_ole && !need_timing {
         return;
     }
     let Ok(mut pkg) = craft_opc::LazyPackage::open(bytes, &craft_pptx::LIMITS) else {
@@ -558,12 +560,17 @@ fn post_import_timing(bytes: &[u8], pres: &mut Presentation) {
     for (i, s) in list.children(craft_xml::Local("sldId")).take(MAX_SLIDE_ENTRIES).enumerate() {
         let Some(target) = s.attr_local("r:id").and_then(|rid| pres_rels.target(rid)).map(str::to_string) else { continue };
         let Ok(Some(sb)) = pkg.read_limited(&target, craft_pptx::MAX_XML_PART as u64) else { continue };
-        let Ok(se) = craft_drawingml::xmlx::parse(&sb) else { continue };
+        let Ok(mut se) = craft_drawingml::xmlx::parse(&sb) else { continue };
         if need_ole && pres.slides.get(i).is_some_and(|sl| has_unpreviewed_ole_shapes(&sl.shapes)) {
             apply_ole_vml_previews(&mut pkg, &types, &target, &se, pres, i);
         }
         let Some(slide_arc) = pres.slides.get_mut(i) else { break };
+        // A timing with an addition of a later version comes in two versions, as the reader takes it.
+        if se.child(craft_xml::Local("timing")).is_none() {
+            craft_drawingml::xmlx::resolve_mc(&mut se);
+        }
         let Some(timing) = se.child(craft_xml::Local("timing")) else { continue };
+        timing::amend(std::sync::Arc::make_mut(slide_arc), timing);
         if need_media && has_media_shapes(&slide_arc.shapes) {
             apply_media_timing(timing, &mut std::sync::Arc::make_mut(slide_arc).shapes);
         }
@@ -581,6 +588,7 @@ fn post_import_timing(bytes: &[u8], pres: &mut Presentation) {
             }
             fold_slide_paragraph_builds(std::sync::Arc::make_mut(slide_arc), &info);
         }
+        timing::keep(std::sync::Arc::make_mut(slide_arc), &se, timing);
     }
 }
 
@@ -1003,7 +1011,10 @@ fn patch_exported_slides(p: &Presentation, bytes: Vec<u8>) -> Result<Vec<u8>, Pp
     let slide_media: Vec<Vec<(u32, &deckcraft_model::MediaClip)>> = p.slides.iter().map(|s| collect_export_media(&s.shapes)).collect();
     let slide_grp_pics: Vec<std::collections::HashSet<u32>> = p.slides.iter().map(|s| collect_grp_fill_pic_spids(&s.shapes)).collect();
     let slide_adjs: Vec<Vec<(u32, &[f64])>> = p.slides.iter().map(|s| collect_large_geom_adjs(&s.shapes)).collect();
-    if slide_media.iter().all(Vec::is_empty) && slide_grp_pics.iter().all(std::collections::HashSet::is_empty) && slide_adjs.iter().all(Vec::is_empty)
+    if slide_media.iter().all(Vec::is_empty)
+        && slide_grp_pics.iter().all(std::collections::HashSet::is_empty)
+        && slide_adjs.iter().all(Vec::is_empty)
+        && !p.slides.iter().any(|s| timing::has_timing(s))
     {
         return Ok(bytes);
     }
@@ -1021,7 +1032,8 @@ fn patch_exported_slides(p: &Presentation, bytes: Vec<u8>) -> Result<Vec<u8>, Pp
             let grp_pics = slide_grp_pics.get(i);
             let adjs = slide_adjs.get(i).map(Vec::as_slice).unwrap_or(&[]);
             let need_grp = grp_pics.is_some_and(|g| !g.is_empty());
-            if media.is_empty() && !need_grp && adjs.is_empty() {
+            let timed = p.slides.get(i).filter(|s| timing::has_timing(s));
+            if media.is_empty() && !need_grp && adjs.is_empty() && timed.is_none() {
                 continue;
             }
             if let Some(target) = s.attr_local("r:id").and_then(|rid| pres_rels.target(rid))
@@ -1035,6 +1047,15 @@ fn patch_exported_slides(p: &Presentation, bytes: Vec<u8>) -> Result<Vec<u8>, Pp
                 }
                 if !adjs.is_empty() {
                     patched = patch_large_geom_adjs(&patched, adjs);
+                }
+                if let Some(slide) = timed {
+                    let mut written = std::collections::HashMap::new();
+                    assign_spids(&slide.shapes, |spid, s| {
+                        written.entry(s.id.0).or_insert(spid);
+                    });
+                    if let Some(xml) = std::str::from_utf8(&patched).ok().and_then(|xml| timing::restore(xml, slide, &written)) {
+                        patched = xml.into_bytes();
+                    }
                 }
                 patches.insert(target.to_string(), patched);
             }

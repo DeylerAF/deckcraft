@@ -13,6 +13,7 @@ mod default_text_style;
 mod export_scale;
 mod fills;
 mod kept_parts;
+mod kept_timing;
 mod locks;
 mod malformed;
 mod master_text_styles;

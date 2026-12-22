@@ -326,6 +326,19 @@ pub struct Animation {
     pub auto_reverse: bool,
 }
 
+/// The timing a slide's animations were read with. The model holds less of an effect than a file does (how a
+/// bounce falls, the letters that come one by one), so what nobody changed is written back from here.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct KeptTiming {
+    /// The file's `p:timing`.
+    pub xml: String,
+    /// The slide's animations as they were read from it.
+    pub animations: Vec<Animation>,
+    /// What else of the slide the timing speaks of, as it was: the paragraphs it brings in, the settings of its films.
+    pub about: String,
+}
+
 impl Default for Animation {
     fn default() -> Self {
         Animation {
