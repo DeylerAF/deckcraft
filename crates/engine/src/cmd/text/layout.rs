@@ -135,7 +135,7 @@ pub fn text_frame(st: &DocState, t: &TextSel) -> Option<(deckcraft_text::TextLay
     let x = xfrm_of(&st.doc, &st.selection, sh);
     let tr = deckcraft_render::shape_geometry(sh, x.w, x.h).text_rect;
     let l = lay(sh, body, tr);
-    let m = deckcraft_render::text_transform(x.affine(), tr, l.rotation);
+    let m = deckcraft_render::text_transform(crate::connect::place_of(st, sh), tr, l.rotation);
     Some((l, m))
 }
 
@@ -181,11 +181,55 @@ pub fn caret_line(st: &DocState, t: &TextSel) -> Option<(deckcraft_geom::Point, 
     // After End on a wrapped line the caret is drawn at that line's end.
     let aff = if t.at_line_end() { deckcraft_text::Affinity::Upstream } else { deckcraft_text::Affinity::Downstream };
     let (cx, top, bot) = l.caret_drawn(deckcraft_text::Pos { para: t.caret.0, ch: t.caret.1 }, aff)?;
-    let m = deckcraft_render::text_transform(x.affine(), geo.text_rect, l.rotation);
+    let m = deckcraft_render::text_transform(crate::connect::place_of(st, sh), geo.text_rect, l.rotation);
     Some((m * deckcraft_geom::Point::new(cx, top), m * deckcraft_geom::Point::new(cx, bot)))
 }
 
 pub(super) fn pos_param(p: &Value, key: &str) -> Option<Pos> {
     let a = p.get(key)?.as_array()?;
     Some((a.first()?.as_u64()? as usize, a.get(1)?.as_u64()? as usize))
+}
+
+#[cfg(test)]
+mod grouped_text_tests {
+    use deckcraft_geom::Rect;
+    use deckcraft_model::{ShapeId, ShapeKind};
+    use serde_json::json;
+
+    use super::{caret_line, text_pos_at};
+    use crate::tools::{Mods, PointerEvent, PointerKind};
+    use crate::{Session, cmd::text::range_underlines};
+
+    /// A group made larger draws its members larger, and their text is edited where it is drawn.
+    #[test]
+    fn a_text_in_a_resized_group_is_edited_where_it_is_drawn() {
+        let mut s = Session::with_new();
+        s.execute("slide.new", &json!({"layout": "blank"})).unwrap();
+        let mut put = |rect: [f64; 4], text: &str| {
+            s.execute("shape.insert", &json!({"preset": "rect", "rect": rect, "text": text})).unwrap()["id"].as_u64().unwrap()
+        };
+        let (a, b) = (put([100.0, 100.0, 100.0, 60.0], "Words"), put([300.0, 100.0, 100.0, 60.0], ""));
+        let group = s.execute("arrange.group", &json!({"ids": [a, b]})).unwrap()["id"].clone();
+        s.execute("shape.sizePosition", &json!({"ids": [group], "x": 200, "y": 300, "w": 600, "h": 120})).unwrap();
+        let ShapeKind::Group { child, .. } = &s.doc().unwrap().selected_shapes()[0].kind else { panic!("no group") };
+        assert_eq!((child.x, child.w), (100.0, 300.0), "the members keep the space they were in");
+
+        let member = ShapeId(a as u32);
+        s.execute("text.edit", &json!({"id": a, "at": [0, 2]})).unwrap();
+        let st = s.doc().unwrap();
+        let t = st.selection.text.clone().unwrap();
+        let drawn = Rect::new(200.0, 300.0, 400.0, 420.0);
+        let (top, bottom) = caret_line(st, &t).unwrap();
+        assert!(drawn.contains(top) && drawn.contains(bottom), "{top:?} {bottom:?}");
+        let middle = top.midpoint(bottom);
+        assert_eq!(text_pos_at(st, &t, middle), (0, 2));
+        let lines = range_underlines(st, member, &[(0, 0, 5)]);
+        assert!(!lines.is_empty() && lines.iter().all(|(from, to)| drawn.contains(*from) && drawn.contains(*to) && from.x < to.x), "{lines:?}");
+        // a press on the text moves the caret, and does not leave the box
+        s.execute("text.edit", &json!({"id": a, "end": true})).unwrap();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(PointerEvent { kind, x: middle.x, y: middle.y, mods: Mods::default(), tol: 4.0, pressure: None }).unwrap();
+        }
+        assert_eq!(s.doc().unwrap().selection.text.as_ref().map(|t| (t.shape, t.caret)), Some((member, (0, 2))));
+    }
 }

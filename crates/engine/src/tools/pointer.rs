@@ -1,4 +1,4 @@
-use super::hit::{EditZone, contains_rect, edit_zone, edited_box, hit_shape, in_table_cell, is_text_first, shape_in_front};
+use super::hit::{EditFrame, EditZone, contains_rect, edit_zone, edited_box, hit_shape, in_table_cell, is_text_first, shape_in_front};
 use super::{
     Arc, DRAW_TABLE, Drag, HistoryEntry, Hit, Mods, Point, PointerEvent, PointerKind, Rect, Result, Session, ShapeId, ShapeKind, TABLE_ERASER,
     TextTarget, ToolKind, Value, Xfrm, box_handles, cmd, is_freeform_tool, json, wordart_handles, xfrm_of,
@@ -82,7 +82,7 @@ impl Session {
         // of the text covers that spot (#931).
         if let Some(e) = edited_box(st)
             && e.movable
-            && edit_zone(&e.xfrm, p, tol) == EditZone::Frame
+            && edit_zone(&e.frame, p, tol) == EditZone::Frame
             && !shape_in_front(st, st.shapes(), e.id, p, tol, 0)
         {
             return Some(Hit::Frame { id: e.id });
@@ -450,9 +450,8 @@ impl Session {
                 let table = st.shape(id).is_some_and(|s| matches!(s.kind, ShapeKind::Table(_)));
                 // A click on the frame band of a text box selects the box whole, as PowerPoint
                 // does, so it can be moved, duplicated or deleted; only the inside takes the caret.
-                let on_frame = text
-                    && is_text_first(st, id)
-                    && st.shape(id).is_some_and(|s| edit_zone(&xfrm_of(&st.doc, &st.selection, s), p, tol) == EditZone::Frame);
+                let on_frame =
+                    text && is_text_first(st, id) && st.shape(id).is_some_and(|s| edit_zone(&EditFrame::of(st, s), p, tol) == EditZone::Frame);
                 let enter_text =
                     (!toggle && !on_frame && ((text && (selected || is_text_first(st, id))) || (table && selected && in_table_cell(st, id, p))))
                         .then_some((id, p));

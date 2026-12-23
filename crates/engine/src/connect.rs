@@ -54,6 +54,13 @@ pub fn locate<'a>(doc: &Presentation, sel: &Selection, shapes: &'a [Shape], id: 
     rec(doc, sel, shapes, id, Affine::IDENTITY, 0)
 }
 
+/// The map from the own box of `sh`, a shape of the current page, onto the slide: through the groups
+/// it is in, whose members are drawn in a space of their own.
+pub fn place_of(st: &crate::DocState, sh: &Shape) -> Affine {
+    let own = xfrm_of(&st.doc, &st.selection, sh).affine();
+    locate(&st.doc, &st.selection, st.shapes(), sh.id).map_or(own, |(_, to_abs)| to_abs * own)
+}
+
 /// Connection sites of shape `id` anywhere in `shapes`, in slide coordinates; `None` when there is
 /// no such shape.
 pub fn sites_of(doc: &Presentation, sel: &Selection, shapes: &[Shape], id: ShapeId) -> Option<Vec<Point>> {

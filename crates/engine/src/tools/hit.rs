@@ -40,9 +40,22 @@ fn member_at(children: &[Shape], to_abs: Affine, p: Point, tol: f64) -> Option<S
 /// The box whose text is being edited on the slide (not speaker notes, not a table cell).
 pub(super) struct EditedBox {
     pub(super) id: ShapeId,
-    pub(super) xfrm: Xfrm,
+    pub(super) frame: EditFrame,
     /// Its frame can be grabbed to move it: not a line (no frame to grab) and not locked.
     pub(super) movable: bool,
+}
+
+/// A box where the slide shows it: its size, and the map from it onto the slide, through the groups it is in.
+pub(super) struct EditFrame {
+    size: (f64, f64),
+    to_slide: Affine,
+}
+
+impl EditFrame {
+    pub(super) fn of(st: &crate::DocState, sh: &Shape) -> Self {
+        let x = xfrm_of(&st.doc, &st.selection, sh);
+        EditFrame { size: (x.w, x.h), to_slide: crate::connect::place_of(st, sh) }
+    }
 }
 
 /// Whether a visible shape drawn in front of `target` is under `p`: the shapes above it in its
@@ -72,7 +85,7 @@ pub(super) fn edited_box(st: &crate::DocState) -> Option<EditedBox> {
         return None;
     }
     let sh = st.shape(t.shape)?;
-    Some(EditedBox { id: t.shape, xfrm: xfrm_of(&st.doc, &st.selection, sh), movable: !sh.is_line() && !sh.locked })
+    Some(EditedBox { id: t.shape, frame: EditFrame::of(st, sh), movable: !sh.is_line() && !sh.locked })
 }
 
 /// Where a point falls against the box of the text being edited.
@@ -85,11 +98,11 @@ pub(super) enum EditZone {
     Outside,
 }
 
-/// Classify slide point `p` against box `x`, in the box's own (rotated, flipped) frame. Inside
+/// Classify slide point `p` against a box, in the box's own (rotated, flipped) frame. Inside
 /// small boxes the band narrows to a quarter of the box so their text stays reachable.
-pub(super) fn edit_zone(x: &Xfrm, p: Point, tol: f64) -> EditZone {
-    let l = x.affine().inverse() * p;
-    let (w, h) = (x.w.max(0.0), x.h.max(0.0));
+pub(super) fn edit_zone(x: &EditFrame, p: Point, tol: f64) -> EditZone {
+    let l = x.to_slide.inverse() * p;
+    let (w, h) = (x.size.0.max(0.0), x.size.1.max(0.0));
     let tol = if tol.is_finite() { tol.max(0.0) } else { 0.0 };
     if !(l.x.is_finite() && l.y.is_finite()) || l.x < -tol || l.y < -tol || l.x > w + tol || l.y > h + tol {
         return EditZone::Outside;
