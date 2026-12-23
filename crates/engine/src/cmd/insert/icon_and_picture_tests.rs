@@ -35,6 +35,18 @@ fn box_text(s: &Session, index: usize) -> Vec<String> {
 }
 
 #[test]
+fn a_picture_is_inserted_at_its_own_resolution() {
+    let dense = [&png()[..33], &[0, 0, 0, 9, 112, 72, 89, 115, 0, 0, 29, 135, 0, 0, 29, 135, 1, 143, 229, 241, 101], &png()[33..]].concat();
+    let mut s = Session::with_new();
+    s.execute("slide.new", &json!({"layout": "Blank"})).unwrap();
+    for (data, side) in [(png(), 6.0), (dense, 3.0)] {
+        s.execute("insert.picture", &json!({"name": "a.png", "data": base64_encode(&data)})).unwrap();
+        let frame = pictures(&s, 1).last().unwrap().xfrm.unwrap();
+        assert_eq!((frame.w, frame.h), (side, side));
+    }
+}
+
+#[test]
 fn two_pictures_one_per_slide_are_one_undo() {
     let mut s = Session::with_new();
     let before = n_slides(&s);
