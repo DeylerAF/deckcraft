@@ -1,14 +1,14 @@
 //! Arrange: order, group, align, distribute, rotate and flip.
 
 use deckcraft_geom::{Point, Rect, Xfrm};
-use deckcraft_model::{Shape, ShapeId, ShapeKind};
+use deckcraft_model::{Presentation, Shape, ShapeId, ShapeKind};
 use serde_json::{Value, json};
 
 use super::{
     CommandSpec, NO_ID_SPACE, bad, bool_or, cmd, edit_geometry, has_doc, has_selection, has_slide, has_two, id_param, ok, str_param, targets,
     usize_param, with_param, xfrm_of,
 };
-use crate::{Result, Session};
+use crate::{Result, Selection, Session};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -40,7 +40,7 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("arrange.group", "Group", ["Arrange"], Some("Cmd+Alt+G"), "{ids?}", has_two, group),
         cmd!("arrange.ungroup", "Ungroup", ["Arrange"], Some("Cmd+Alt+Shift+G"), "{ids?}", has_selection, ungroup),
-        cmd!("arrange.regroup", "Regroup", ["Arrange"], Some("Cmd+Alt+J"), "{}", has_doc, regroup),
+        cmd!("arrange.regroup", "Regroup", ["Arrange"], Some("Cmd+Alt+J"), "{}", has_parted, regroup),
         cmd!(
             "arrange.align",
             "Align",
@@ -418,19 +418,34 @@ fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+/// The objects of the group that was ungrouped last, among the groups a selected object was in: the
+/// ones that are still there, when they are two or more (from the undo history).
+fn parted(s: &Session) -> Option<Vec<ShapeId>> {
+    let st = s.active()?;
+    // Object ids are only unique within a slide.
+    let place = |doc: &Presentation, sel: &Selection| (sel.target, doc.slides.get(sel.slide).map(|slide| slide.id));
+    let here = place(&st.doc, &st.selection);
+    let now = super::current_shapes(&st.doc, &st.selection)?;
+    let undo = &st.history.undo;
+    undo.iter().enumerate().rev().filter(|(_, step)| step.label == "Ungroup" && place(&step.doc, &step.selection) == here).find_map(|(at, step)| {
+        let after = undo.get(at + 1).map_or(&st.doc, |next| &next.doc);
+        let left = super::current_shapes(after, &step.selection)?;
+        let gone = super::current_shapes(&step.doc, &step.selection)?.iter().filter(|x| !left.iter().any(|y| y.id == x.id));
+        gone.filter_map(|x| if let ShapeKind::Group { children, .. } = &x.kind { Some(children) } else { None }).find_map(|children| {
+            let ids: Vec<ShapeId> = now.iter().map(|x| x.id).filter(|id| children.iter().any(|c| c.id == *id)).collect();
+            (ids.len() >= 2 && ids.iter().any(|id| st.selection.shapes.contains(id))).then_some(ids)
+        })
+    })
+}
+
+fn has_parted(s: &Session) -> std::result::Result<(), String> {
+    has_doc(s)?;
+    parted(s).map(|_| ()).ok_or_else(|| "nothing to regroup".into())
+}
+
 fn regroup(s: &mut Session, _p: &Value) -> Result<Value> {
-    // Regroup the most recently ungrouped objects (from the undo history).
-    let st = s.doc()?;
-    let last = st.history.undo.iter().rev().find(|e| e.label == "Ungroup").map(|e| e.selection.shapes.clone());
-    match last {
-        Some(prev_group) => {
-            // The ungroup's selection held the group id; its children are the current selection when nothing else changed.
-            let _ = prev_group;
-            let ids = s.doc()?.selection.shapes.clone();
-            if ids.len() >= 2 { s.execute("arrange.group", &json!({"ids": ids})) } else { Err(bad("arrange.regroup", "nothing to regroup")) }
-        }
-        None => Err(bad("arrange.regroup", "nothing to regroup")),
-    }
+    let ids = parted(s).ok_or_else(|| bad("arrange.regroup", "nothing to regroup"))?;
+    s.execute("arrange.group", &json!({"ids": ids}))
 }
 
 /// `to` of arrange.align and arrange.distribute: `Some(true)` for the slide, `Some(false)` for the

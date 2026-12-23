@@ -11,6 +11,33 @@ fn session() -> Session {
 }
 
 #[test]
+fn regroup_brings_back_the_group_a_selected_object_was_in() {
+    let mut s = session();
+    s.execute("slide.new", &json!({"layout": "blank"})).unwrap();
+    let ids: Vec<u64> = (0..5)
+        .map(|n| s.execute("shape.insert", &json!({"preset": "rect", "rect": [20 + 90 * n, 30, 80, 40]})).unwrap()["id"].as_u64().unwrap())
+        .collect();
+    let refused = |s: &Session| s.commands().iter().any(|info| info.id == "arrange.regroup" && !info.enabled);
+    assert!(refused(&s), "nothing was ungrouped");
+    for pair in [[ids[0], ids[1]], [ids[2], ids[3]]] {
+        let g = s.execute("arrange.group", &json!({"ids": pair})).unwrap()["id"].as_u64().unwrap();
+        s.execute("arrange.ungroup", &json!({"ids": [g]})).unwrap();
+    }
+    // Objects that were in no group are not made into one.
+    s.execute("edit.select", &json!({"ids": [ids[4]]})).unwrap();
+    assert!(refused(&s) && s.execute("arrange.regroup", &json!({})).is_err());
+    // One object of a group is enough, and it says which group.
+    for (one, pair) in [(ids[1], [ids[0], ids[1]]), (ids[2], [ids[2], ids[3]])] {
+        s.execute("edit.select", &json!({"ids": [one, ids[4]]})).unwrap();
+        let g = s.execute("arrange.regroup", &json!({})).unwrap()["id"].as_u64().unwrap();
+        let group = s.doc().unwrap().shape(ShapeId(g as u32)).unwrap().clone();
+        let deckcraft_model::ShapeKind::Group { children, .. } = &group.kind else { panic!("a group") };
+        assert_eq!(children.iter().map(|c| u64::from(c.id.0)).collect::<Vec<_>>(), pair);
+        assert!(refused(&s), "the group is there again");
+    }
+}
+
+#[test]
 fn id_targeted_shape_commands_can_edit_an_offscreen_slide_without_changing_the_view() {
     let mut s = session();
     let target = s.execute("shape.insert", &json!({"preset": "rect", "rect": [20, 30, 80, 40], "text": "Target"})).unwrap()["id"].as_u64().unwrap();

@@ -272,7 +272,12 @@ impl ShowState {
     /// slide has "advance on click" off, which leaves only the animation steps.
     fn background_click(&mut self, pres: &Presentation) -> Click {
         let advance = pres.slides.get(self.slide).and_then(|s| s.transition.as_ref()).is_none_or(|t| t.advance_on_click);
-        let steps_left = self.playing || self.step < ShowState::steps(pres, self.slide);
-        if advance || steps_left { Click::Show(self.next(pres)) } else { Click::None }
+        let steps = ShowState::steps(pres, self.slide);
+        if advance || self.step + usize::from(self.playing) < steps {
+            return Click::Show(self.next(pres));
+        }
+        // The last step ends and the slide stays, also when the step repeats until this click.
+        self.end_endless_triggers(&ShowState::timeline(pres, self.slide));
+        if self.playing { Click::Show(self.step_done(pres)) } else { Click::None }
     }
 }

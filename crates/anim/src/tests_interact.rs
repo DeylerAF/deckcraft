@@ -151,6 +151,28 @@ fn advance_on_click_off_still_plays_animation_steps() {
 }
 
 #[test]
+fn a_step_that_repeats_until_a_click_ends_with_it_and_the_slide_stays() {
+    let main = |id: u32, repeat: u32| Animation {
+        shape: ShapeId(id),
+        class: AnimClass::Emphasis,
+        effect: "spin".into(),
+        duration_ms: 500,
+        repeat,
+        ..Default::default()
+    };
+    let s1 = slide(1000, vec![shape(1), shape(2)], vec![main(1, u32::MAX), main(2, u32::MAX)], false);
+    let pres = Presentation { slides: vec![s1, slide(1001, vec![], vec![], false)], ..Default::default() };
+    let mut r = Run::new(pres, vec![vec![hit(1, None)], vec![]]);
+    assert!(matches!(r.click(), Click::Show(ShowAction::PlayStep(0))));
+    // The next click ends the first effect and starts the second one, as it is not the last.
+    assert!(matches!(r.click(), Click::Show(ShowAction::PlayStep(1))));
+    assert!(matches!(r.click(), Click::Show(ShowAction::FinishStep(1))));
+    assert_eq!((r.show.slide, r.show.playing), (0, false));
+    assert_eq!(r.click(), Click::None);
+    assert_eq!(r.show.next(&r.pres), ShowAction::Slide(1));
+}
+
+#[test]
 fn a_shape_without_an_action_blocks_the_one_beneath_it() {
     let s = slide(1000, vec![shape(1), shape(2)], vec![], true);
     let pres = Presentation { slides: vec![s, slide(1001, vec![], vec![], true)], ..Default::default() };
