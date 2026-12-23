@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use deckcraft_color::ColorScheme;
 use deckcraft_geom::Size;
-use deckcraft_model::text::{Run, RunKind, TextBody};
+use deckcraft_model::text::{Run, RunKind, RunProps, TextBody};
 use deckcraft_model::theme::{FontScheme, Theme, builtin_color_schemes, builtin_font_schemes, builtin_format_schemes, builtin_themes};
 use deckcraft_model::{Background, Fill, Master, MasterId, MediaId, MediaItem, PhType, Presentation, Shape, ShapeId, defaults};
 use serde_json::{Value, json};
@@ -99,7 +99,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Header and Footer…",
             ["Insert", "Text"],
             None,
-            "{date?: bool, dateText?: fixed text, slideNumber?: bool, footer?: bool, footerText?, hideOnTitle?: bool, all?: bool (default true)}",
+            "{date?: bool, dateText?: fixed text, dateFormat?: datetime1..datetime13, language?: of an automatic date, slideNumber?: bool, footer?: bool, footerText?, hideOnTitle?: bool, all?: bool (default true)}",
             has_doc,
             header_footer
         ),

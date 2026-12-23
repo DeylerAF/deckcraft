@@ -27,10 +27,11 @@ pub use album::{
 use album::{photo_album, photo_album_edit};
 pub use chart::chart_type;
 use chart::{chart, chart_data, chart_options, chart_type_cmd};
-use links::{action_button, hyperlink, shape_action};
+use links::{action_button, hyperlink, remove_link, shape_action};
 pub use picture::content_type;
 pub(crate) use picture::media_bytes;
 use picture::{audio, picture, video};
+pub(crate) use text_fields::lang_param;
 use text_fields::{date_time, slide_number, symbol, word_art};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -102,7 +103,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Date & Time",
             ["Insert", "Text"],
             None,
-            "{format?: datetime1..datetime13, update?: bool, language?: en-US|en-GB|fr-FR|ja-JP|sv-SE} — no keys opens the dialog; in the Handout or Notes Master view it fills the selected date placeholder (else the master's own) and answers where: \"master\"",
+            "{format?: datetime1..datetime13, update?: bool, language?: en-US|en-GB|es|es-MX…|fr-FR|ja-JP|sv-SE} — no keys opens the dialog; in the Handout or Notes Master view it fills the selected date placeholder (else the master's own) and answers where: \"master\"",
             has_slide,
             date_time
         ),
@@ -124,6 +125,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{url? | slide?: index, tooltip?, text?: shown when nothing is selected, highlightClick?, ids?}",
             has_text_or_shapes,
             hyperlink
+        ),
+        cmd!(
+            "insert.removeLink",
+            "Remove Link",
+            ["Insert", "Links"],
+            None,
+            "{ids?} (in the text being edited: the links of the selection, or the whole link the caret is in; else what a click on the selected shapes does)",
+            has_text_or_shapes,
+            remove_link
         ),
         cmd!("chart.type", "Change Chart Type", ["Chart Design", "Type"], None, "{type, id?}", has_selection, chart_type_cmd),
         cmd!(
@@ -465,6 +475,68 @@ mod tests {
         assert!(text.chars().next().is_some_and(|c| c.is_ascii_digit()) && !text.contains(','), "{text}");
         let v = s.execute("insert.dateTime", &json!({"format": "datetime4", "update": false, "language": "en-US"})).unwrap();
         assert!(v["text"].as_str().is_some_and(|t| t.contains(',')), "{v}");
+    }
+
+    #[test]
+    fn a_long_spanish_date_has_spanish_names() {
+        let mut s = session();
+        edit_title(&mut s);
+        for (given, tag) in [("es-MX", "es-MX"), ("es_do", "es-DO"), ("ES", "es-ES"), ("es-419", "es-419")] {
+            let v = s.execute("insert.dateTime", &json!({"format": "datetime2", "language": given})).unwrap();
+            assert!(v["text"].as_str().is_some_and(|t| t.contains(" de ") && !t.contains("day")), "{v}");
+            let title = s.doc().unwrap().current_slide().unwrap().shapes[0].text.clone().unwrap();
+            assert!(title.paragraphs[0].runs.iter().any(|r| r.props.lang.as_deref() == Some(tag)), "{given}: {title:?}");
+        }
+        for wrong in ["es-", "es-mexico", "est", "es-4"] {
+            assert!(s.execute("insert.dateTime", &json!({"format": "datetime2", "language": wrong})).is_err(), "{wrong}");
+        }
+    }
+
+    /// The addresses of the title's links, run by run.
+    fn title_links(s: &Session) -> Vec<(String, bool)> {
+        let title = s.doc().unwrap().current_slide().unwrap().shapes[0].text.clone().unwrap();
+        title.paragraphs.iter().flat_map(|p| &p.runs).map(|r| (r.text.clone(), r.props.link.is_some())).collect()
+    }
+
+    #[test]
+    fn a_link_is_taken_off_the_text_and_off_a_shape() {
+        let mut s = session();
+        let id = s.doc().unwrap().current_slide().unwrap().shapes[0].id.0;
+        s.execute("text.edit", &json!({"id": id})).unwrap();
+        s.execute("text.insert", &json!({"text": "See the page now"})).unwrap();
+        let caret = |s: &mut Session, from: usize, to: usize| {
+            s.execute("text.edit", &json!({"id": id})).unwrap();
+            s.execute("text.select", &json!({"anchor": [0, from], "caret": [0, to]})).unwrap();
+        };
+        caret(&mut s, 4, 12);
+        s.execute("insert.hyperlink", &json!({"url": "https://example.com"})).unwrap();
+        // Two runs of one link: the whole link goes with the caret in either of them.
+        caret(&mut s, 4, 7);
+        s.execute("format.bold", &json!({})).unwrap();
+        assert_eq!(title_links(&s).iter().filter(|(_, linked)| *linked).count(), 2);
+        for at in [4, 6, 9, 12] {
+            caret(&mut s, at, at);
+            let before = undo(&s);
+            s.execute("insert.removeLink", &json!({})).unwrap();
+            assert!(title_links(&s).iter().all(|(_, linked)| !linked), "caret at {at}");
+            assert_eq!(undo(&s), before + 1);
+            assert!(title_links(&s).len() > 1, "what is bold stays bold");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        // Outside a link there is nothing to take away.
+        caret(&mut s, 1, 1);
+        assert!(s.execute("insert.removeLink", &json!({})).is_err());
+        // A selection loses the links it holds and no more.
+        caret(&mut s, 8, 16);
+        s.execute("insert.removeLink", &json!({})).unwrap();
+        assert_eq!(title_links(&s).iter().filter(|(_, linked)| *linked).map(|(t, _)| t.as_str()).collect::<String>(), "the ");
+        // A shape.
+        s.execute("edit.deselect", &json!({})).unwrap();
+        s.execute("edit.select", &json!({"ids": [id]})).unwrap();
+        s.execute("insert.hyperlink", &json!({"url": "https://example.com"})).unwrap();
+        assert!(s.doc().unwrap().current_slide().unwrap().shapes[0].click.is_some());
+        s.execute("insert.removeLink", &json!({})).unwrap();
+        assert!(s.doc().unwrap().current_slide().unwrap().shapes[0].click.is_none());
     }
 
     #[test]

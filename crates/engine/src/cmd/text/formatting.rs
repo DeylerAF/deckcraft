@@ -205,6 +205,39 @@ pub(crate) fn link_text(s: &mut Session, link: Hyperlink, display: &str) -> Resu
     Ok(json!({"caret": [pos.0, pos.1]}))
 }
 
+/// Where the link the caret is in begins and ends: the runs beside each other with the same link.
+fn link_around(body: &TextBody, at: Pos) -> Option<(Pos, Pos)> {
+    let para = body.paragraphs.get(at.0)?;
+    let mut from = 0;
+    let runs: Vec<(usize, usize, Option<&Hyperlink>)> = para
+        .runs
+        .iter()
+        .map(|run| {
+            let start = from;
+            from += run.char_len();
+            (start, from, run.props.link.as_ref())
+        })
+        .collect();
+    let hit = runs.iter().position(|(a, b, link)| link.is_some() && *a <= at.1 && at.1 <= *b)?;
+    let link = runs.get(hit)?.2;
+    let first = runs.iter().take(hit + 1).rev().take_while(|run| run.2 == link).last()?.0;
+    let last = runs.iter().skip(hit).take_while(|run| run.2 == link).last()?.1;
+    Some(((at.0, first), (at.0, last)))
+}
+
+/// Unlink the text being edited: every link of the selection, or the whole one the caret is in.
+pub(crate) fn unlink_text(s: &mut Session) -> Result<Value> {
+    let st = s.doc()?;
+    let Some(t) = st.selection.text.clone() else { return Err(bad("insert.removeLink", "not editing text")) };
+    let (mut a, mut b) = t.ordered();
+    if a == b {
+        let body = body_of(st, &t).cloned().unwrap_or_default();
+        (a, b) = link_around(&body, a).ok_or_else(|| bad("insert.removeLink", "there is no link at the caret"))?;
+    }
+    edit_text(s, |body, _| ed::format(body, a, b, &|rp: &mut RunProps| rp.link = None))?;
+    ok()
+}
+
 /// Apply paragraph changes to the paragraphs touched by the selection (or all paragraphs of the
 /// selected shapes).
 pub(crate) fn format_para(s: &mut Session, f: &(dyn Fn(&mut deckcraft_model::text::Paragraph) + Send + Sync)) -> Result<Value> {

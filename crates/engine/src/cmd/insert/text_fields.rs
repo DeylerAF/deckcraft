@@ -74,15 +74,39 @@ fn date_time_apply(p: &Value) -> bool {
     p.as_object().is_some_and(|o| o.contains_key("format") || o.contains_key("update") || o.contains_key("language"))
 }
 
-fn canon_lang(raw: &str) -> Option<&'static str> {
-    match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
-        "en" | "en-us" => Some("en-US"),
-        "en-gb" => Some("en-GB"),
-        "fr" | "fr-fr" => Some("fr-FR"),
-        "ja" | "ja-jp" => Some("ja-JP"),
-        "sv" | "sv-se" => Some("sv-SE"),
-        _ => None,
+/// The languages a date can be written in, as an error names them.
+const LANGUAGES: &str = "`language` must be en-US, en-GB, es (with any region), fr-FR, ja-JP or sv-SE";
+
+/// The BCP 47 tag of a language a date can be written in, however its case and separator are.
+pub(crate) fn canon_lang(raw: &str) -> Option<String> {
+    let lang = raw.trim().to_ascii_lowercase().replace('_', "-");
+    let known = match lang.as_str() {
+        "en" | "en-us" => "en-US",
+        "en-gb" => "en-GB",
+        "es" => "es-ES",
+        "fr" | "fr-fr" => "fr-FR",
+        "ja" | "ja-jp" => "ja-JP",
+        "sv" | "sv-se" => "sv-SE",
+        _ => {
+            let region = lang.strip_prefix("es-")?;
+            let real = match region.len() {
+                2 => region.bytes().all(|b| b.is_ascii_lowercase()),
+                3 => region.bytes().all(|b| b.is_ascii_digit()),
+                _ => false,
+            };
+            return real.then(|| format!("es-{}", region.to_ascii_uppercase()));
+        }
+    };
+    Some(known.to_string())
+}
+
+/// The `language` of a command, `None` when it gives none.
+pub(crate) fn lang_param(p: &Value, cmd: &str) -> Result<Option<String>> {
+    if p.get("language").is_none() {
+        return Ok(None);
     }
+    let raw = str_param(p, "language").unwrap_or_default();
+    canon_lang(raw).map(Some).ok_or_else(|| bad(cmd, LANGUAGES))
 }
 
 fn date_opts(p: &Value) -> Result<DateOpts> {
@@ -95,22 +119,15 @@ fn date_opts(p: &Value) -> Result<DateOpts> {
     if p.get("update").is_some() && bool_param(p, "update").is_none() {
         return Err(bad("insert.dateTime", "`update` must be true or false"));
     }
-    let lang = if p.get("language").is_some() {
-        let raw = str_param(p, "language").filter(|l| !l.trim().is_empty());
-        let Some(raw) = raw else {
-            return Err(bad("insert.dateTime", "`language` must be en-US, en-GB, fr-FR, ja-JP or sv-SE"));
-        };
-        Some(canon_lang(raw).ok_or_else(|| bad("insert.dateTime", "`language` must be en-US, en-GB, fr-FR, ja-JP or sv-SE"))?.to_string())
-    } else {
-        None
-    };
+    let lang = lang_param(p, "insert.dateTime")?;
     let format = str_param(p, "format").unwrap_or("datetime1").to_string();
     let sample = date_sample(&format, lang.as_deref())?;
     Ok(DateOpts { format, update: bool_or(p, "update", true), lang, sample })
 }
 
 /// The text `format` shows now in `lang`. Errors when that language has no names for the format
-/// (month names and AM/PM are English only). An empty string where there is no clock (wasm).
+/// (month names and AM/PM are English and Spanish only). An empty string where there is no clock
+/// (wasm).
 fn date_sample(format: &str, lang: Option<&str>) -> Result<String> {
     use deckcraft_text::datetime::{DateTime, field_text};
     let probe = DateTime::new(2026, 10, 9, 20, 5, 7);

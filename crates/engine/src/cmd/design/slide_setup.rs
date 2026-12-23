@@ -1,6 +1,6 @@
 use super::{
-    Arc, NO_ID_SPACE, PhType, Result, Run, RunKind, Session, Shape, ShapeId, Size, TextBody, Value, bad, bool_or, bool_param, defaults, f64_param,
-    json, ok, str_param,
+    Arc, NO_ID_SPACE, PhType, Result, Run, RunKind, RunProps, Session, Shape, ShapeId, Size, TextBody, Value, bad, bool_or, bool_param, defaults,
+    f64_param, json, ok, str_param,
 };
 
 /// The size unsized table-cell text draws at, per outline level 0–8: the master's other-text
@@ -158,6 +158,8 @@ pub(super) fn slide_size(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(super) fn header_footer(s: &mut Session, p: &Value) -> Result<Value> {
+    // The language an automatic date is written in; without one the text's own, or English.
+    let lang = crate::cmd::insert::lang_param(p, "design.headerFooter")?;
     s.edit(|doc, sel| {
         let hf = &mut doc.header_footer;
         if let Some(v) = bool_param(p, "date") {
@@ -235,8 +237,8 @@ pub(super) fn header_footer(s: &mut Session, p: &Value) -> Result<Value> {
                             PhType::Date if hf.date_text.is_empty() => TextBody {
                                 paragraphs: vec![deckcraft_model::Paragraph {
                                     runs: vec![Run {
-                                        text: date_now(&hf.date_format),
-                                        props: Default::default(),
+                                        text: date_now(&hf.date_format, lang.as_deref()),
+                                        props: RunProps { lang: lang.clone(), ..Default::default() },
                                         kind: RunKind::Field { field: date_kind(&hf.date_format).into() },
                                     }],
                                     ..Default::default()
@@ -264,7 +266,7 @@ pub(super) fn header_footer(s: &mut Session, p: &Value) -> Result<Value> {
                             // The deck's format always travels; whether the caller asked for it
                             // is what decides if it may rewrite a field the slide already has
                             // (see `set_date`).
-                            set_date(sh, &hf.date_text, &hf.date_format, format_given);
+                            set_date(sh, &hf.date_text, &hf.date_format, format_given, lang.as_deref());
                         }
                     }
                     _ => {}
@@ -281,10 +283,12 @@ fn date_kind(format: &str) -> &str {
     if deckcraft_text::datetime::DATE_KINDS.contains(&format) { format } else { "datetime1" }
 }
 
-/// The saved text of a date field of `format`, as it shows now.
-fn date_now(format: &str) -> String {
+/// The saved text of a date field of `format`, as it shows now in `lang` (English without one, or
+/// where that language has no names for it).
+fn date_now(format: &str, lang: Option<&str>) -> String {
     let kind = date_kind(format);
-    deckcraft_text::datetime::DateTime::now_local().and_then(|now| deckcraft_text::datetime::field_text(kind, None, now)).unwrap_or_else(today)
+    let shown = |now| deckcraft_text::datetime::field_text(kind, lang, now).or_else(|| deckcraft_text::datetime::field_text(kind, None, now));
+    deckcraft_text::datetime::DateTime::now_local().and_then(shown).unwrap_or_else(today)
 }
 
 /// Point a slide's date placeholder at a fixed date (its own plain text) or, for an empty
@@ -300,21 +304,29 @@ fn date_now(format: &str) -> String {
 /// build a `datetime1`: a slide that went from `datetime11` to fixed text and back came away on
 /// the short date. With nothing to preserve, the deck's remembered format is the right one to
 /// take (noted in review).
-fn set_date(sh: &mut Shape, fixed: &str, format: &str, format_given: bool) {
+fn set_date(sh: &mut Shape, fixed: &str, format: &str, format_given: bool, lang: Option<&str>) {
     let runs = || sh.text.iter().flat_map(|t| &t.paragraphs).flat_map(|p| &p.runs);
     let field_now = runs().find_map(|r| match &r.kind {
         RunKind::Field { field } if deckcraft_text::datetime::is_date_field(field) => Some(field.clone()),
         _ => None,
     });
     let has_field = field_now.is_some();
-    let props = runs().next().map(|r| r.props.clone()).unwrap_or_default();
+    let mut props = runs().next().map(|r| r.props.clone()).unwrap_or_default();
+    let other_lang = lang.is_some() && props.lang.as_deref() != lang;
+    if let Some(lang) = lang {
+        props.lang = Some(lang.to_string());
+    }
     let format = if format_given || !has_field { format } else { "" };
     let want = date_kind(format);
     let (text, kind) = match fixed {
-        // Automatic: keep the field, but follow a format that has changed.
-        "" if field_now.as_deref() == Some(want) => return,
-        "" if has_field && format.is_empty() => return,
-        "" => (date_now(format), RunKind::Field { field: want.into() }),
+        // Automatic: keep the field, but follow a format or a language that has changed.
+        "" if field_now.as_deref() == Some(want) && !other_lang => return,
+        "" if has_field && format.is_empty() && !other_lang => return,
+        "" => {
+            // A field that only changes its language keeps its own format.
+            let want = field_now.as_deref().filter(|_| format.is_empty()).unwrap_or(want);
+            (date_now(want, props.lang.as_deref()), RunKind::Field { field: want.into() })
+        }
         _ if !has_field && sh.text.as_ref().is_some_and(|t| t.text() == fixed) => return,
         _ => (fixed.to_string(), RunKind::Text),
     };
@@ -445,6 +457,30 @@ mod header_footer_date_tests {
         s.execute("design.headerFooter", &json!({"date": true, "dateFormat": "datetime5", "all": false})).unwrap();
         s.execute("design.headerFooter", &json!({"date": true, "dateText": "", "all": true})).unwrap();
         assert_eq!(dates(&s)[0].1.as_deref(), Some("datetime5"), "the slide's own format survives");
+    }
+
+    /// The date is written in the language it is given, and keeps its format when only the
+    /// language changes.
+    #[test]
+    fn the_automatic_date_takes_the_language_it_is_given() {
+        let langs = |s: &Session| -> Vec<Option<String>> {
+            let d = &s.doc().unwrap().doc;
+            let dates = d.slides.iter().flat_map(|sl| sl.shapes.iter()).filter(|sh| sh.ph_type() == Some(PhType::Date));
+            dates.flat_map(|sh| sh.text.iter()).flat_map(|t| &t.paragraphs).flat_map(|p| &p.runs).map(|r| r.props.lang.clone()).collect()
+        };
+        let mut s = Session::with_new();
+        s.execute("design.headerFooter", &json!({"date": true, "dateFormat": "datetime2", "language": "es-mx"})).unwrap();
+        assert!(dates(&s)[0].0.contains(" de "), "{:?}", dates(&s));
+        assert_eq!(langs(&s), vec![Some("es-MX".to_string())]);
+        // Without a language nothing of it changes.
+        s.execute("design.headerFooter", &json!({"date": true, "dateText": ""})).unwrap();
+        assert!(dates(&s)[0].0.contains(" de "), "{:?}", dates(&s));
+        // Another language alone keeps the format.
+        s.execute("design.headerFooter", &json!({"date": true, "dateText": "", "language": "en-US"})).unwrap();
+        assert_eq!(dates(&s)[0].1.as_deref(), Some("datetime2"));
+        assert!(!dates(&s)[0].0.contains(" de "), "{:?}", dates(&s));
+        assert_eq!(langs(&s), vec![Some("en-US".to_string())]);
+        assert!(s.execute("design.headerFooter", &json!({"date": true, "language": "xx"})).is_err());
     }
 
     /// Header & Footer's automatic date takes the format it is given. `HeaderFooter::date_format`

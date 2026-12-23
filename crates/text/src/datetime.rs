@@ -4,8 +4,8 @@
 //! The field types and their formats follow ECMA-376 Part 1, §21.1.2.2.4 (`fld`): `datetime1`
 //! to `datetime13`, written as in PowerPoint's English (United States) Date and Time list.
 //! `datetime` and `datetimeFigureOut` show the language's short date. Numeric dates follow the
-//! run's language; formats with month or day names, or AM/PM, are only computed for English, so
-//! other languages keep the text the file was saved with.
+//! run's language; formats with month or day names, or AM/PM, are only computed for English and
+//! Spanish, so other languages keep the text the file was saved with.
 
 /// A local date and time: what the clock read, or a fixed moment (tests, deterministic output).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +58,9 @@ impl DateTime {
 
 const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const MONTHS_ES: [&str; 12] =
+    ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
+const DAYS_ES: [&str; 7] = ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"];
 
 /// Is field `kind` a date/time field?
 pub fn is_date_field(kind: &str) -> bool {
@@ -85,12 +88,16 @@ pub const DATE_KINDS: [&str; 13] = [
 
 /// The text date/time field `kind` shows at `now` in a run of language `lang` (BCP 47, e.g.
 /// `en-US`). `None` when `kind` isn't a date/time type this knows, `now` isn't a real date, or
-/// the format needs names in a language other than English: the field keeps its saved text.
+/// the format needs names in a language other than English or Spanish: the field keeps its saved
+/// text.
 pub fn field_text(kind: &str, lang: Option<&str>, now: DateTime) -> Option<String> {
     if !now.is_valid() {
         return None;
     }
     let lang = lang.map(str::trim).filter(|l| !l.is_empty()).unwrap_or("en-US").to_ascii_lowercase();
+    if lang == "es" || lang.starts_with("es-") {
+        return spanish_text(kind, &lang, now);
+    }
     let english = lang == "en" || lang.starts_with("en-");
     let month = MONTHS.get(now.month.checked_sub(1)? as usize)?;
     let mon = month.get(..3)?;
@@ -130,6 +137,34 @@ pub fn field_text(kind: &str, lang: Option<&str>, now: DateTime) -> Option<Strin
         "datetime13" => named(format!("{h12}:{mi:02}:{s:02} {ampm}")),
         _ => None,
     }
+}
+
+/// [`field_text`] in Spanish: names in small letters, the day first, and the 24-hour clock beside a
+/// date. September is «sept» in Spain and «sep» elsewhere.
+fn spanish_text(kind: &str, lang: &str, now: DateTime) -> Option<String> {
+    let month = MONTHS_ES.get(now.month.checked_sub(1)? as usize)?;
+    let mon = if now.month == 9 && matches!(lang, "es" | "es-es") { "sept" } else { month.get(..3)? };
+    let day = DAYS_ES.get(now.weekday())?;
+    let (d, y, yy) = (now.day, now.year, now.year.rem_euclid(100));
+    let (h, mi, s) = (now.hour, now.minute, now.second);
+    let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+    let half = if h < 12 { "a. m." } else { "p. m." };
+    let short = short_date(lang, now);
+    Some(match kind {
+        "datetime" | "datetimeFigureOut" | "datetime1" => short,
+        "datetime2" => format!("{day}, {d} de {month} de {y}"),
+        "datetime3" | "datetime4" => format!("{d} de {month} de {y}"),
+        "datetime5" => format!("{d}-{mon}-{yy:02}"),
+        "datetime6" => format!("{month} {yy:02}"),
+        "datetime7" => format!("{mon}-{yy:02}"),
+        "datetime8" => format!("{short} {h}:{mi:02}"),
+        "datetime9" => format!("{short} {h}:{mi:02}:{s:02}"),
+        "datetime10" => format!("{h}:{mi:02}"),
+        "datetime11" => format!("{h}:{mi:02}:{s:02}"),
+        "datetime12" => format!("{h12}:{mi:02} {half}"),
+        "datetime13" => format!("{h12}:{mi:02}:{s:02} {half}"),
+        _ => return None,
+    })
 }
 
 /// The short (numeric) date of language `lang` (lower case), US order unless the language is
@@ -196,6 +231,38 @@ mod tests {
         assert_eq!(field_text("datetime2", Some("en-GB"), FRI).as_deref(), Some("Friday, 9 October 2026"));
         assert_eq!(field_text("datetime4", Some("en-AU"), FRI).as_deref(), Some("9 October 2026"));
         assert_eq!(field_text("datetime4", Some("en-US"), FRI).as_deref(), Some("October 9, 2026"));
+    }
+
+    #[test]
+    fn spanish_formats_have_spanish_names() {
+        let f = |k: &str| field_text(k, Some("es-MX"), FRI);
+        let shown: Vec<String> = DATE_KINDS.iter().map(|kind| f(kind).unwrap()).collect();
+        assert_eq!(
+            shown,
+            [
+                "09/10/2026",
+                "viernes, 9 de octubre de 2026",
+                "9 de octubre de 2026",
+                "9 de octubre de 2026",
+                "9-oct-26",
+                "octubre 26",
+                "oct-26",
+                "09/10/2026 20:05",
+                "09/10/2026 20:05:07",
+                "20:05",
+                "20:05:07",
+                "8:05 p. m.",
+                "8:05:07 p. m.",
+            ]
+        );
+        assert_eq!(f("datetimeFigureOut"), f("datetime1"));
+        let september = DateTime::new(2026, 9, 2, 0, 0, 0);
+        assert_eq!(field_text("datetime7", Some("es-ES"), september).as_deref(), Some("sept-26"));
+        assert_eq!(field_text("datetime7", Some("es-DO"), september).as_deref(), Some("sep-26"));
+        assert_eq!(field_text("datetime12", Some("es"), september).as_deref(), Some("12:00 a. m."));
+        assert_eq!(field_text("slidenum", Some("es"), september), None);
+        // Estonian is not Spanish.
+        assert_eq!(field_text("datetime2", Some("est"), FRI), None);
     }
 
     /// The long English dates as PowerPoint on Windows shows them on Tuesday 27 October 2026, read

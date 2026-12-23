@@ -33,6 +33,18 @@ pub(super) fn hyperlink(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+/// Takes a link away: from the text being edited (the selection, or the whole link the caret is
+/// in), or from the selected shapes.
+pub(super) fn remove_link(s: &mut Session, p: &Value) -> Result<Value> {
+    if s.doc()?.selection.text.is_some() {
+        return crate::cmd::text::unlink_text(s);
+    }
+    edit_shapes(s, p, "insert.removeLink", |sh| {
+        sh.click = None;
+        Ok(())
+    })
+}
+
 /// Insert ▸ Action (Action Settings): what clicking the selected shapes, or pointing at them, does
 /// in a show.
 pub(super) fn shape_action(s: &mut Session, p: &Value) -> Result<Value> {
