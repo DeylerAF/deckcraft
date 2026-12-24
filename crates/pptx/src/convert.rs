@@ -2078,6 +2078,7 @@ fn layout_from(l: craft_pptx::Layout) -> deckcraft_model::Layout {
         background: l.background.map(background_from),
         show_master_shapes: l.show_master_shapes,
         preserve: l.preserve,
+        user_drawn: false,
         color_map: l.color_map,
         raw_ext: l.raw_ext,
     }
@@ -2113,6 +2114,8 @@ fn master_from(m: craft_pptx::Master) -> deckcraft_model::Master {
         layouts: m.layouts.into_iter().map(layout_from).collect(),
         color_map: m.color_map,
         preserve: m.preserve,
+        // The header and footer switches and the user-drawn flag are read after the conversion.
+        hf: None,
         raw_ext: m.raw_ext,
     }
 }

@@ -243,6 +243,7 @@ pub fn build_master(size: Size, theme: Theme, first_id: u32) -> (Master, u32) {
             background: None,
             show_master_shapes: true,
             preserve: true,
+            user_drawn: false,
             color_map: None,
             raw_ext: None,
         });
@@ -475,6 +476,7 @@ pub fn build_master(size: Size, theme: Theme, first_id: u32) -> (Master, u32) {
         layouts,
         color_map: vec![],
         preserve: false,
+        hf: None,
         raw_ext: None,
     };
     (master, b.next + 1)

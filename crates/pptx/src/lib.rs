@@ -11,6 +11,7 @@ mod audio;
 mod cfb;
 mod convert;
 mod effect_sounds;
+mod masters;
 mod notes_page;
 mod timing;
 mod xml;
@@ -732,6 +733,7 @@ pub fn import(bytes: &[u8]) -> Result<Presentation, PptxError> {
     let mut pres = craft_pptx::import(bytes, &DeckDefaults).map(convert::pres_from_craft)?;
     post_import_timing(bytes, &mut pres);
     post_import_notes(bytes, &mut pres);
+    masters::post_import(bytes, &mut pres);
     Ok(pres)
 }
 
@@ -752,6 +754,7 @@ pub fn import_report(bytes: &[u8]) -> Result<(Presentation, Vec<String>, Vec<Str
     let mut pres = convert::pres_from_craft(p);
     post_import_timing(bytes, &mut pres);
     post_import_notes(bytes, &mut pres);
+    masters::post_import(bytes, &mut pres);
     Ok((pres, missing, warnings))
 }
 
@@ -763,6 +766,7 @@ pub fn import_with_chart_budget(bytes: &[u8], points: usize) -> Result<Presentat
     let mut pres = craft_pptx::import_with_chart_budget(bytes, &DeckDefaults, points).map(convert::pres_from_craft)?;
     post_import_timing(bytes, &mut pres);
     post_import_notes(bytes, &mut pres);
+    masters::post_import(bytes, &mut pres);
     Ok(pres)
 }
 
@@ -1066,6 +1070,7 @@ fn patch_exported_slides(p: &Presentation, exported: &craft_pptx::Presentation, 
         && slide_adjs.iter().all(Vec::is_empty)
         && !p.slides.iter().any(|s| timing::has_timing(s))
         && !p.slides.iter().any(|s| s.notes_page.is_some())
+        && !masters::needed(p)
     {
         return Ok(bytes);
     }
@@ -1126,6 +1131,7 @@ fn patch_exported_slides(p: &Presentation, exported: &craft_pptx::Presentation, 
             }
         }
     }
+    masters::patch(p, &pkg, &pres_path, &mut patches);
     if patches.is_empty() {
         return Ok(bytes);
     }
@@ -1393,7 +1399,7 @@ mod group_fill_roundtrip_tests {
 
 #[cfg(test)]
 mod notes_masters_roundtrip_tests {
-    use deckcraft_model::defaults;
+    use deckcraft_model::{MasterHf, defaults};
     use std::sync::Arc;
 
     /// A notes page as the file has it, in the form the model keeps (see `notes_page`): the slide
@@ -1420,6 +1426,19 @@ mod notes_masters_roundtrip_tests {
         let page = roundtrip.slides[0].notes_page.as_deref().expect("the notes page is kept");
         assert!(page.contains("type=\"sldNum\""), "{page}");
         assert!(page.contains("<a:t>1</a:t>"), "the cached slide number is the slide's: {page}");
+    }
+
+    #[test]
+    fn master_flags_and_user_drawn_layouts_survive_a_pptx_round_trip() {
+        let mut p = defaults::new_presentation(None);
+        let m = Arc::make_mut(&mut p.masters[0]);
+        m.hf = Some(MasterHf { ftr: false, dt: false, ..MasterHf::default() });
+        m.layouts[0].user_drawn = true;
+
+        let roundtrip = crate::import(&crate::export(&p).expect("export")).expect("import");
+        assert_eq!(roundtrip.masters[0].hf, Some(MasterHf { ftr: false, dt: false, ..MasterHf::default() }));
+        assert!(roundtrip.masters[0].layouts[0].user_drawn);
+        assert!(!roundtrip.masters[0].layouts[1].user_drawn);
     }
 
     #[test]

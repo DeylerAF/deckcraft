@@ -769,6 +769,9 @@ pub struct Layout {
     pub background: Option<Background>,
     pub show_master_shapes: bool,
     pub preserve: bool,
+    /// `userDrawn`: the layout was made by the user (kept for the file's sake, shown nowhere).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub user_drawn: bool,
     /// `clrMapOvr`: a colour map replacing the master's for this layout and the slides using it
     /// (dark "section" layouts map `bg1` to `dk1`); None follows the master.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -808,8 +811,28 @@ pub struct Master {
     /// `bg1`→`lt1` etc. Default mapping when empty.
     pub color_map: Vec<(String, String)>,
     pub preserve: bool,
+    /// `p:hf`: which footer placeholders new slides get, as the file has it; None when the file
+    /// has no `p:hf`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hf: Option<MasterHf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw_ext: Option<String>,
+}
+
+/// `p:hf` of a master: which footer placeholders new slides get. An attribute the file leaves out is true.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MasterHf {
+    pub sld_num: bool,
+    pub hdr: bool,
+    pub ftr: bool,
+    pub dt: bool,
+}
+
+impl Default for MasterHf {
+    fn default() -> Self {
+        MasterHf { sld_num: true, hdr: true, ftr: true, dt: true }
+    }
 }
 
 impl Master {
