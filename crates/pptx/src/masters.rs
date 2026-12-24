@@ -6,7 +6,7 @@
 
 use craft_xml::{El, Local, Node, Pat};
 use deckcraft_model::{MasterHf, Presentation};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Reads the flags of the file's masters and layouts into the model. Masters and layouts are
@@ -25,16 +25,13 @@ pub fn post_import(bytes: &[u8], pres: &mut Presentation) {
     };
     let pres_rels = pkg.rels(&pres_path).unwrap_or_default();
     let masters = id_targets(&pres_el, "sldMasterIdLst", "sldMasterId", &pres_rels);
-    for (i, part) in masters.iter().enumerate() {
-        let Some(root) = load(&mut pkg, part) else { continue };
+    for (i, (root, layouts)) in model_masters(&mut pkg, &masters).into_iter().enumerate() {
         let Some(m) = pres.masters.get_mut(i) else { break };
         let m = Arc::make_mut(m);
         m.hf = hf_of(&root);
-        let layouts = layout_parts(&mut pkg, part, &root);
-        for (j, lp) in layouts.iter().enumerate() {
-            let Some(lroot) = load(&mut pkg, lp) else { continue };
+        for (j, lroot) in layouts.iter().enumerate() {
             if let Some(l) = m.layouts.get_mut(j) {
-                l.user_drawn = user_drawn_of(&lroot);
+                l.user_drawn = user_drawn_of(lroot);
             }
         }
     }
@@ -113,13 +110,46 @@ fn id_targets(pres: &El, list: &str, item: &str, rels: &craft_opc::Rels) -> Vec<
         .unwrap_or_default()
 }
 
-fn layout_parts(pkg: &mut craft_opc::LazyPackage, master: &str, root: &El) -> Vec<String> {
-    let rels = pkg.rels(master).unwrap_or_default();
-    let ids: Vec<String> = root
-        .child(Local("sldLayoutIdLst"))
-        .map(|l| l.children(Local("sldLayoutId")).filter_map(|e| e.attr_local("r:id")).map(str::to_string).collect())
-        .unwrap_or_default();
-    ids.iter().filter_map(|rid| rels.target(rid).map(str::to_string)).collect()
+/// The masters of the model, in its order, each with its parsed XML and the parsed XML of its
+/// layouts in the model's order. craft-pptx reads a master only when its part is readable and a
+/// master is not listed twice; it reads the layouts a master lists, then the other layouts it
+/// relates to, each once (a layout that an earlier master read is not read again) and only when
+/// its part is readable. Using the same rule keeps position `i` and `j` of the model the master
+/// and layout of the same part.
+fn model_masters(pkg: &mut craft_opc::LazyPackage, masters: &[String]) -> Vec<(El, Vec<El>)> {
+    let mut seen_masters: HashSet<String> = HashSet::new();
+    let mut seen_layouts: HashSet<String> = HashSet::new();
+    let mut out = vec![];
+    for part in masters {
+        if !seen_masters.insert(craft_opc::normalize(part)) {
+            continue;
+        }
+        let Some(root) = load(pkg, part) else { continue };
+        let rels = pkg.rels(part).unwrap_or_default();
+        let mut lpaths: Vec<String> = root
+            .child(Local("sldLayoutIdLst"))
+            .map(|l| {
+                l.children(Local("sldLayoutId")).filter_map(|e| e.attr_local("r:id")).filter_map(|rid| rels.target(rid)).map(str::to_string).collect()
+            })
+            .unwrap_or_default();
+        for r in rels.all("slideLayout") {
+            if !lpaths.iter().any(|x| craft_opc::normalize(x) == craft_opc::normalize(&r.target)) {
+                lpaths.push(r.target.clone());
+            }
+        }
+        let mut layouts = vec![];
+        for lp in lpaths.iter().take(1000) {
+            let key = craft_opc::normalize(lp);
+            if seen_layouts.contains(&key) {
+                continue;
+            }
+            let Some(lroot) = load(pkg, lp) else { continue };
+            seen_layouts.insert(key);
+            layouts.push(lroot);
+        }
+        out.push((root, layouts));
+    }
+    out
 }
 
 fn load(pkg: &mut craft_opc::LazyPackage, part: &str) -> Option<El> {

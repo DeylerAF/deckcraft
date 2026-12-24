@@ -474,3 +474,23 @@ fn notes_master_and_handout_master_shape_count_bounds() {
     assert_eq!(q.handout_master.as_ref().expect("handout_master").shapes.len(), 20_000);
     deckcraft_pptx::export(&q).expect("re-export");
 }
+
+#[test]
+fn a_user_drawn_flag_stays_with_its_layout_when_an_earlier_layout_is_unreadable() {
+    let mut p = defaults::new_presentation(None);
+    let m = std::sync::Arc::make_mut(&mut p.masters[0]);
+    assert!(m.layouts.len() >= 2, "the default master has layouts to flag");
+    m.layouts[1].user_drawn = true;
+    let bytes = deckcraft_pptx::export(&p).expect("export");
+
+    let mut es = entries(&bytes);
+    let first = es.iter_mut().find(|(n, _)| n == "ppt/slideLayouts/slideLayout1.xml").expect("layout 1");
+    first.1 = b"<p:sldLayout".to_vec();
+    let broken = rezip(&es);
+
+    // The unreadable layout is left out, so the flagged layout (the file's second) is now the first.
+    let q = deckcraft_pptx::import(&broken).expect("import");
+    let flags: Vec<bool> = q.masters[0].layouts.iter().map(|l| l.user_drawn).collect();
+    assert_eq!(flags.first(), Some(&true), "the flag stays with its layout: {flags:?}");
+    assert!(flags.iter().skip(1).all(|f| !f), "no other layout is flagged: {flags:?}");
+}
