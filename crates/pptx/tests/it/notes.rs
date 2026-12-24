@@ -128,3 +128,55 @@ fn empty_notes_slide_is_preserved_on_save_and_reopen() {
     let mut z2 = zip::ZipArchive::new(Cursor::new(saved_again)).expect("zip");
     assert!(z2.by_name(NOTES).is_ok(), "empty notes slide part is kept on subsequent export");
 }
+
+/// Copies a package entry by entry: `edit` returns the new bytes of an entry, or `None` to keep it.
+fn rewrite_package(bytes: &[u8], mut edit: impl FnMut(&str, &[u8]) -> Option<Vec<u8>>) -> Vec<u8> {
+    let mut src = zip::ZipArchive::new(Cursor::new(bytes)).expect("zip");
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..src.len() {
+        let mut f = src.by_index(i).expect("entry");
+        let name = f.name().to_string();
+        let mut data = vec![];
+        f.read_to_end(&mut data).expect("read");
+        let data = edit(&name, &data).unwrap_or(data);
+        out.start_file(name, zip::write::SimpleFileOptions::default()).expect("start");
+        out.write_all(&data).expect("write");
+    }
+    out.finish().expect("finish").into_inner()
+}
+
+#[test]
+fn a_notes_page_stays_with_its_own_slide_when_an_earlier_slide_is_lost() {
+    // Two slides with notes; the first slide's part is unreadable, so the file opens with one slide
+    // (the second). Its notes page must not take the first slide's footer.
+    let mut p = defaults::new_presentation(None);
+    Arc::make_mut(&mut p.slides[0]).notes = TextBody::from_text("first");
+    let mut second = (*p.slides[0]).clone();
+    second.id = deckcraft_model::SlideId(1_000_001);
+    second.notes = TextBody::from_text("second");
+    p.slides.push(Arc::new(second));
+    let bytes = deckcraft_pptx::export(&p).expect("export");
+
+    const FOOTER: &str = concat!(
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="90" name="Footer Placeholder 9"/><p:cNvSpPr/>"#,
+        r#"<p:nvPr><p:ph type="ftr" sz="quarter" idx="11"/></p:nvPr></p:nvSpPr><p:spPr/>"#,
+        r#"<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>first footer</a:t></a:r></a:p></p:txBody></p:sp>"#,
+    );
+    let mut footer_added = false;
+    let damaged = rewrite_package(&bytes, |name, data| match name {
+        "ppt/slides/slide1.xml" => Some(b"not xml".to_vec()),
+        n if n == NOTES => {
+            footer_added = true;
+            let xml = String::from_utf8(data.to_vec()).expect("utf8");
+            Some(xml.replacen("</p:spTree>", &format!("{FOOTER}</p:spTree>"), 1).into_bytes())
+        }
+        _ => None,
+    });
+    assert!(footer_added, "the export has no {NOTES}");
+
+    let q = deckcraft_pptx::import(&damaged).expect("import");
+    assert_eq!(q.slides.len(), 1, "the unreadable slide is left out");
+    assert_eq!(q.slides[0].notes.text(), "second", "the surviving slide keeps its own notes");
+    let page = q.slides[0].notes_page.clone().unwrap_or_default();
+    assert!(!page.contains("first footer"), "the lost slide's footer must not move to the next slide: {page}");
+}

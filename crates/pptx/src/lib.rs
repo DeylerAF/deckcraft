@@ -548,23 +548,8 @@ fn post_import_timing(bytes: &[u8], pres: &mut Presentation) {
     } else {
         craft_opc::ContentTypes::default()
     };
-    let root_rels = pkg.rels("").unwrap_or_default();
-    let pres_path = root_rels.first("officeDocument").map(|r| r.target.clone()).unwrap_or_else(|| "ppt/presentation.xml".into());
-    let Ok(Some(pres_bytes)) = pkg.read_limited(&pres_path, craft_pptx::MAX_XML_PART as u64) else {
-        return;
-    };
-    let Ok(pres_el) = craft_drawingml::xmlx::parse(&pres_bytes) else {
-        return;
-    };
-    let pres_rels = pkg.rels(&pres_path).unwrap_or_default();
-    let Some(list) = pres_el.child(craft_xml::Local("sldIdLst")) else {
-        return;
-    };
     let mut sounds_read = effect_sounds::Known::new();
-    for (i, s) in list.children(craft_xml::Local("sldId")).take(MAX_SLIDE_ENTRIES).enumerate() {
-        let Some(target) = s.attr_local("r:id").and_then(|rid| pres_rels.target(rid)).map(str::to_string) else { continue };
-        let Ok(Some(sb)) = pkg.read_limited(&target, craft_pptx::MAX_XML_PART as u64) else { continue };
-        let Ok(mut se) = craft_drawingml::xmlx::parse(&sb) else { continue };
+    for (i, (target, mut se)) in model_slide_parts(&mut pkg).into_iter().enumerate() {
         if need_ole && pres.slides.get(i).is_some_and(|sl| has_unpreviewed_ole_shapes(&sl.shapes)) {
             apply_ole_vml_previews(&mut pkg, &types, &target, &se, pres, i);
         }
@@ -603,6 +588,38 @@ fn post_import_timing(bytes: &[u8], pres: &mut Presentation) {
     }
 }
 
+/// The parts of the slides of the model, in the model's order, each with its parsed XML. craft-pptx
+/// reads a slide-list entry only when its relationship resolves, the part is not listed twice (the
+/// first entry wins) and the part reads as XML; the other entries have no slide in the model. Using
+/// the same rule keeps the `i`-th slide of the model the `i`-th part here, so a post-import pass
+/// that looks a slide up by position does not move its data to the next slide.
+fn model_slide_parts(pkg: &mut craft_opc::LazyPackage) -> Vec<(String, craft_xml::El)> {
+    let root_rels = pkg.rels("").unwrap_or_default();
+    let pres_path = root_rels.first("officeDocument").map(|r| r.target.clone()).unwrap_or_else(|| "ppt/presentation.xml".into());
+    let Ok(Some(pres_bytes)) = pkg.read_limited(&pres_path, craft_pptx::MAX_XML_PART as u64) else {
+        return vec![];
+    };
+    let Ok(pres_el) = craft_drawingml::xmlx::parse(&pres_bytes) else {
+        return vec![];
+    };
+    let pres_rels = pkg.rels(&pres_path).unwrap_or_default();
+    let Some(list) = pres_el.child(craft_xml::Local("sldIdLst")) else {
+        return vec![];
+    };
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut parts = vec![];
+    for s in list.children(craft_xml::Local("sldId")).take(MAX_SLIDE_ENTRIES) {
+        let Some(target) = s.attr_local("r:id").and_then(|rid| pres_rels.target(rid)).map(str::to_string) else { continue };
+        if !seen.insert(craft_opc::normalize(&target)) {
+            continue;
+        }
+        let Ok(Some(bytes)) = pkg.read_limited(&target, craft_pptx::MAX_XML_PART as u64) else { continue };
+        let Ok(el) = craft_drawingml::xmlx::parse(&bytes) else { continue };
+        parts.push((target, el));
+    }
+    parts
+}
+
 /// The rest of each notes page (see [`notes_page`]): craft-pptx keeps only the notes text. A notes
 /// part that more than one slide names is kept on the first slide, as craft-pptx does.
 fn post_import_notes(bytes: &[u8], pres: &mut Presentation) {
@@ -612,21 +629,8 @@ fn post_import_notes(bytes: &[u8], pres: &mut Presentation) {
     let Ok(mut pkg) = craft_opc::LazyPackage::open(bytes, &craft_pptx::LIMITS) else {
         return;
     };
-    let root_rels = pkg.rels("").unwrap_or_default();
-    let pres_path = root_rels.first("officeDocument").map(|r| r.target.clone()).unwrap_or_else(|| "ppt/presentation.xml".into());
-    let Ok(Some(pres_bytes)) = pkg.read_limited(&pres_path, craft_pptx::MAX_XML_PART as u64) else {
-        return;
-    };
-    let Ok(pres_el) = craft_drawingml::xmlx::parse(&pres_bytes) else {
-        return;
-    };
-    let pres_rels = pkg.rels(&pres_path).unwrap_or_default();
-    let Some(list) = pres_el.child(craft_xml::Local("sldIdLst")) else {
-        return;
-    };
     let mut owned: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (i, s) in list.children(craft_xml::Local("sldId")).take(MAX_SLIDE_ENTRIES).enumerate() {
-        let Some(target) = s.attr_local("r:id").and_then(|rid| pres_rels.target(rid)).map(str::to_string) else { continue };
+    for (i, (target, _)) in model_slide_parts(&mut pkg).into_iter().enumerate() {
         let Some(notes) = pkg.rels(&target).unwrap_or_default().first("notesSlide").map(|r| r.target.clone()) else { continue };
         if !owned.insert(craft_opc::normalize(&notes)) {
             continue;
