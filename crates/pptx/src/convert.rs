@@ -181,7 +181,8 @@ fn picture_adjust_from(a: cd_style::PictureAdjust) -> dm_style::PictureAdjust {
 fn picture_fill_to(p: &dm_style::PictureFill) -> cd_style::PictureFill {
     cd_style::PictureFill {
         media: media_id_to(p.media),
-        svg: None,
+        // an artistic effect is on the pixels only
+        svg: p.svg.filter(|_| p.artistic.is_none()).map(media_id_to),
         crop: p.crop,
         mode: picture_mode_to(&p.mode),
         alpha: p.alpha,
@@ -200,6 +201,7 @@ fn picture_fill_from(p: cd_style::PictureFill) -> dm_style::PictureFill {
         adjust: picture_adjust_from(p.adjust),
         upright: p.upright,
         artistic: p.artistic.map(|a| dm_style::Artistic { effect: a.effect, original: media_id_from(a.original) }),
+        svg: p.svg.map(media_id_from),
     }
 }
 

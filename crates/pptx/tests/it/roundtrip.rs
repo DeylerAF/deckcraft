@@ -46,6 +46,8 @@ pub fn rich_deck() -> Presentation {
     p.props.author = "DeckCraft tests".into();
     p.props.created = "2025-01-02T03:04:05Z".into();
     let img = p.add_media("image1.png", "image/png", png(40, 30, [200, 40, 40])).expect("media");
+    let icon = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><circle cx="4" cy="4" r="3" fill="#c81e1e"/></svg>"##;
+    let icon = p.add_media("icon.svg", "image/svg+xml", icon.to_vec()).unwrap();
     let img2 = p.add_media("image2.png", "image/png", png(8, 8, [20, 140, 220])).expect("media");
     let video = p.add_media("clip.mp4", "video/mp4", b"\x00\x00\x00\x18ftypmp42not-a-real-video".to_vec()).expect("media");
 
@@ -245,6 +247,7 @@ pub fn rich_deck() -> Presentation {
             adjust: PictureAdjust { brightness: 0.2, contrast: -0.1, grayscale: true, ..Default::default() },
             upright: false,
             artistic: None,
+            svg: Some(icon),
         },
     };
     let mut tiled = shape(&mut p, "Tiled", 350.0, 120.0, 200.0, 150.0);
@@ -760,6 +763,9 @@ fn pictures_media_and_ink_round_trip() {
     assert_eq!(fa.alpha, fb.alpha);
     assert_eq!(fa.adjust, fb.adjust);
     assert_eq!(p.media(fa.media).map(|m| m.data.clone()), q.media(fb.media).map(|m| m.data.clone()));
+    let svg = |deck: &Presentation, fill: &PictureFill| fill.svg.and_then(|id| deck.media(id)).map(|m| (m.data.clone(), m.content_type.clone()));
+    assert!(svg(&p, fa).is_some());
+    assert_eq!(svg(&p, fa), svg(&q, fb));
     let t = by_name(&q.slides[2], "Tiled");
     assert!(matches!(&t.fill, Some(Fill::Picture(pf)) if matches!(pf.mode, PictureMode::Tile { sx, .. } if sx == 0.5)));
     let v = by_name(&q.slides[2], "Video");

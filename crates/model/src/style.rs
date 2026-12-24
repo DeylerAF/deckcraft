@@ -181,6 +181,10 @@ pub struct PictureFill {
     /// picture; the original is kept to change or remove the effect.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artistic: Option<Artistic>,
+    /// The picture as vector graphics (`asvg:svgBlip`), which Office draws in place of `media`: an
+    /// icon or a graphic, whose `media` is only a drawing of it for older programs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub svg: Option<MediaId>,
 }
 
 /// An applied artistic effect: its `a14` name (e.g. `artisticBlur`) and the original picture.
