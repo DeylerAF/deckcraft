@@ -15,7 +15,7 @@ pub fn keep(root: &El) -> Option<String> {
     let tree = root.child(Local("cSld"))?.child(Local("spTree"))?;
     let source = tree.elements().position(|sp| is_sp(sp) && is_body(sp) && sp.child(Local("txBody")).is_some());
     let mut out = El::new("p:spTree");
-    out.attrs = root.attrs.iter().filter(|(k, _)| k.starts_with("xmlns")).cloned().collect();
+    out.attrs = root.attrs.iter().filter(|(k, _)| root_attr(k)).cloned().collect();
     for (i, e) in tree.elements().enumerate() {
         if is_sp(e) && (Some(i) == source || is_img(e)) {
             out.children.push(Node::El(stub(e)));
@@ -181,8 +181,15 @@ fn local(name: &str) -> &str {
     name.rsplit(':').next().unwrap_or(name)
 }
 
+/// The attributes of the page root that the kept shapes need: the namespace declarations, and the
+/// list of ignorable namespaces (`mc:Ignorable`), which says which of the kept attributes an
+/// application may skip.
+fn root_attr(name: &str) -> bool {
+    name.starts_with("xmlns") || name == "mc:Ignorable"
+}
+
 fn kept_ns(kept: &El) -> Vec<(String, String)> {
-    kept.attrs.iter().filter(|(k, _)| k.starts_with("xmlns")).cloned().collect()
+    kept.attrs.iter().filter(|(k, _)| root_attr(k)).cloned().collect()
 }
 
 fn set_attr(e: &mut El, name: &str, value: &str) {
@@ -288,5 +295,25 @@ mod tests {
         unique.dedup();
         assert_eq!(all.len(), unique.len(), "shape ids unique: {all:?}");
         assert_eq!(all.len(), 4, "group, picture, body, slide number: {all:?}");
+    }
+
+    #[test]
+    fn compose_keeps_the_ignorable_namespaces_of_the_page_root() {
+        // A page whose root marks an extension namespace as ignorable, with an attribute in it.
+        let page = PAGE
+            .replacen(r#"<p:notes xmlns:a="#, r#"<p:notes xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x9="urn:example:x9" mc:Ignorable="x9" xmlns:a="#, 1)
+            .replacen(
+                "</p:spTree>",
+                r#"<p:sp><p:nvSpPr><p:cNvPr id="8" name="Footer"/><p:cNvSpPr/><p:nvPr><p:ph type="ftr" idx="11"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" x9:tag="1"/><a:t>Footer</a:t></a:r></a:p></p:txBody></p:sp></p:spTree>"#,
+                1,
+            );
+        let root = craft_drawingml::xmlx::parse(page.as_bytes()).expect("page");
+        let kept = keep(&root).expect("kept");
+        let out = compose(&kept, WRITTEN.as_bytes(), 4).expect("composed");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains(r#"mc:Ignorable="x9""#), "the page still says x9 is ignorable: {text}");
+        assert!(text.contains("x9:tag=\"1\""), "{text}");
+        assert!(text.contains("xmlns:x9="), "{text}");
+        craft_drawingml::xmlx::parse(text.as_bytes()).expect("well formed");
     }
 }
