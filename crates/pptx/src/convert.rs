@@ -2016,6 +2016,8 @@ fn slide_from(s: craft_pptx::Slide) -> deckcraft_model::Slide {
         color_map: s.color_map,
         tags: s.tags,
         raw_ext: s.raw_ext,
+        // The notes page is read by the wrapper after the conversion.
+        notes_page: None,
     }
 }
 

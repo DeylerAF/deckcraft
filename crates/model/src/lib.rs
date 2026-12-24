@@ -653,6 +653,12 @@ pub struct Slide {
     /// Unmodelled XML kept for round-trip (custom data).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw_ext: Option<String>,
+    /// The rest of the notes page as the file has it: its `p:spTree` with the shapes other than
+    /// the notes text (slide number, date, header and footer, and any other), namespaces declared.
+    /// The body and the slide picture are kept as placeholders the export fills in. None when the
+    /// file had no notes page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes_page: Option<String>,
 }
 
 impl Default for Slide {
@@ -674,6 +680,7 @@ impl Default for Slide {
             color_map: None,
             tags: vec![],
             raw_ext: None,
+            notes_page: None,
         }
     }
 }

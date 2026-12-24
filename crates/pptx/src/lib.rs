@@ -11,6 +11,7 @@ mod audio;
 mod cfb;
 mod convert;
 mod effect_sounds;
+mod notes_page;
 mod timing;
 mod xml;
 
@@ -601,6 +602,43 @@ fn post_import_timing(bytes: &[u8], pres: &mut Presentation) {
     }
 }
 
+/// The rest of each notes page (see [`notes_page`]): craft-pptx keeps only the notes text. A notes
+/// part that more than one slide names is kept on the first slide, as craft-pptx does.
+fn post_import_notes(bytes: &[u8], pres: &mut Presentation) {
+    if !pres.slides.iter().any(|s| s.has_notes_slide) {
+        return;
+    }
+    let Ok(mut pkg) = craft_opc::LazyPackage::open(bytes, &craft_pptx::LIMITS) else {
+        return;
+    };
+    let root_rels = pkg.rels("").unwrap_or_default();
+    let pres_path = root_rels.first("officeDocument").map(|r| r.target.clone()).unwrap_or_else(|| "ppt/presentation.xml".into());
+    let Ok(Some(pres_bytes)) = pkg.read_limited(&pres_path, craft_pptx::MAX_XML_PART as u64) else {
+        return;
+    };
+    let Ok(pres_el) = craft_drawingml::xmlx::parse(&pres_bytes) else {
+        return;
+    };
+    let pres_rels = pkg.rels(&pres_path).unwrap_or_default();
+    let Some(list) = pres_el.child(craft_xml::Local("sldIdLst")) else {
+        return;
+    };
+    let mut owned: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (i, s) in list.children(craft_xml::Local("sldId")).take(MAX_SLIDE_ENTRIES).enumerate() {
+        let Some(target) = s.attr_local("r:id").and_then(|rid| pres_rels.target(rid)).map(str::to_string) else { continue };
+        let Some(notes) = pkg.rels(&target).unwrap_or_default().first("notesSlide").map(|r| r.target.clone()) else { continue };
+        if !owned.insert(craft_opc::normalize(&notes)) {
+            continue;
+        }
+        let Ok(Some(nb)) = pkg.read_limited(&notes, craft_pptx::MAX_XML_PART as u64) else { continue };
+        let Ok(ne) = craft_drawingml::xmlx::parse(&nb) else { continue };
+        let Some(slide_arc) = pres.slides.get_mut(i) else { break };
+        if let Some(page) = notes_page::keep(&ne) {
+            std::sync::Arc::make_mut(slide_arc).notes_page = Some(page);
+        }
+    }
+}
+
 fn span_ms(a: &deckcraft_model::anim::Animation) -> u32 {
     let iterations = if a.repeat == u32::MAX || a.repeat <= 1 { 1 } else { a.repeat.min(1_000) };
     a.duration_ms.saturating_mul(if a.auto_reverse { 2 } else { 1 }).saturating_mul(iterations)
@@ -693,6 +731,7 @@ pub fn import(bytes: &[u8]) -> Result<Presentation, PptxError> {
     preflight_slides(bytes)?;
     let mut pres = craft_pptx::import(bytes, &DeckDefaults).map(convert::pres_from_craft)?;
     post_import_timing(bytes, &mut pres);
+    post_import_notes(bytes, &mut pres);
     Ok(pres)
 }
 
@@ -712,6 +751,7 @@ pub fn import_report(bytes: &[u8]) -> Result<(Presentation, Vec<String>, Vec<Str
     missing.extend(lost);
     let mut pres = convert::pres_from_craft(p);
     post_import_timing(bytes, &mut pres);
+    post_import_notes(bytes, &mut pres);
     Ok((pres, missing, warnings))
 }
 
@@ -722,6 +762,7 @@ pub fn import_with_chart_budget(bytes: &[u8], points: usize) -> Result<Presentat
     preflight_slides(bytes)?;
     let mut pres = craft_pptx::import_with_chart_budget(bytes, &DeckDefaults, points).map(convert::pres_from_craft)?;
     post_import_timing(bytes, &mut pres);
+    post_import_notes(bytes, &mut pres);
     Ok(pres)
 }
 
@@ -1024,6 +1065,7 @@ fn patch_exported_slides(p: &Presentation, exported: &craft_pptx::Presentation, 
         && slide_grp_pics.iter().all(std::collections::HashSet::is_empty)
         && slide_adjs.iter().all(Vec::is_empty)
         && !p.slides.iter().any(|s| timing::has_timing(s))
+        && !p.slides.iter().any(|s| s.notes_page.is_some())
     {
         return Ok(bytes);
     }
@@ -1043,7 +1085,9 @@ fn patch_exported_slides(p: &Presentation, exported: &craft_pptx::Presentation, 
             let adjs = slide_adjs.get(i).map(Vec::as_slice).unwrap_or(&[]);
             let need_grp = grp_pics.is_some_and(|g| !g.is_empty());
             let timed = p.slides.get(i).filter(|s| timing::has_timing(s));
-            if media.is_empty() && !need_grp && adjs.is_empty() && timed.is_none() {
+            // The notes page is written with the slide's notes; a slide without one writes none.
+            let notes = p.slides.get(i).filter(|s| s.notes_page.is_some() && (s.has_notes_slide || !s.notes.is_empty()));
+            if media.is_empty() && !need_grp && adjs.is_empty() && timed.is_none() && notes.is_none() {
                 continue;
             }
             if let Some(target) = s.attr_local("r:id").and_then(|rid| pres_rels.target(rid))
@@ -1070,6 +1114,13 @@ fn patch_exported_slides(p: &Presentation, exported: &craft_pptx::Presentation, 
                         patched = xml.into_bytes();
                         parts.commit(plan, &played, &mut patches);
                     }
+                }
+                if let Some(page) = notes.and_then(|s| s.notes_page.as_deref())
+                    && let Some(part) = pkg.rels(target).first("notesSlide").map(|r| r.target.clone())
+                    && let Some(written) = pkg.get(&part)
+                    && let Some(xml) = notes_page::compose(page, written, p.slide_number(i))
+                {
+                    patches.insert(part, xml);
                 }
                 patches.insert(target.to_string(), patched);
             }
@@ -1337,5 +1388,45 @@ mod group_fill_roundtrip_tests {
                 children.iter().map(|c| &c.fill).collect::<Vec<_>>()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod notes_masters_roundtrip_tests {
+    use deckcraft_model::defaults;
+    use std::sync::Arc;
+
+    /// A notes page as the file has it, in the form the model keeps (see `notes_page`): the slide
+    /// number placeholder with a cached number that the export replaces.
+    const KEPT_PAGE: &str = concat!(
+        r#"<p:spTree xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" "#,
+        r#"xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">"#,
+        r#"<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>"#,
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="9" name="Slide Number Placeholder 8"/><p:cNvSpPr/>"#,
+        r#"<p:nvPr><p:ph type="sldNum" sz="quarter" idx="10"/></p:nvPr></p:nvSpPr><p:spPr/>"#,
+        r#"<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:fld id="{1}" type="slidenum"><a:rPr lang="en-US"/><a:t>0</a:t></a:fld>"#,
+        r#"</a:p></p:txBody></p:sp></p:spTree>"#,
+    );
+
+    #[test]
+    fn notes_page_survives_a_pptx_round_trip() {
+        let mut p = defaults::new_presentation(None);
+        {
+            let s = Arc::make_mut(&mut p.slides[0]);
+            s.has_notes_slide = true;
+            s.notes_page = Some(KEPT_PAGE.to_string());
+        }
+        let roundtrip = crate::import(&crate::export(&p).expect("export")).expect("import");
+        let page = roundtrip.slides[0].notes_page.as_deref().expect("the notes page is kept");
+        assert!(page.contains("type=\"sldNum\""), "{page}");
+        assert!(page.contains("<a:t>1</a:t>"), "the cached slide number is the slide's: {page}");
+    }
+
+    #[test]
+    fn a_slide_without_a_notes_page_writes_none() {
+        let mut p = defaults::new_presentation(None);
+        Arc::make_mut(&mut p.slides[0]).notes_page = Some(KEPT_PAGE.to_string());
+        let roundtrip = crate::import(&crate::export(&p).expect("export")).expect("import");
+        assert!(roundtrip.slides[0].notes_page.is_none(), "no notes part, no page");
     }
 }
