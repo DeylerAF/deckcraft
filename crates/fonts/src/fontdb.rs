@@ -55,6 +55,28 @@ pub fn substitutes(family: &str) -> &'static [&'static str] {
     }
 }
 
+/// Open sans-serif stand-ins for a well-known wide or geometric family that a document names but
+/// that is not installed, tried in order before Calibri (see [`FontDb::document_face`]). The order
+/// follows the average lowercase advance: on the installed fonts DejaVu Sans is 0.563 em, Open
+/// Sans 0.522, Noto Sans 0.530, Roboto 0.499, Liberation Sans 0.490 and Carlito 0.456 (measured
+/// on the font files), so Carlito, the narrowest, comes after the wide stand-ins. Montserrat and
+/// Poppins are wider than Open Sans (public metrics; their files are not on this system to measure).
+pub fn wide_sans_stand_ins(family: &str) -> &'static [&'static str] {
+    match family.to_ascii_lowercase().as_str() {
+        "montserrat" => &["Poppins", "DejaVu Sans", "Open Sans", "Noto Sans"],
+        "poppins" => &["Montserrat", "DejaVu Sans", "Open Sans", "Noto Sans"],
+        "century gothic" => &["Montserrat", "Poppins", "DejaVu Sans", "Open Sans"],
+        "verdana" => &["DejaVu Sans", "Noto Sans"],
+        "open sans" => &["Noto Sans", "DejaVu Sans"],
+        "inter" => &["Noto Sans", "Open Sans", "Adwaita Sans"],
+        "futura" | "avenir" | "avenir next" | "raleway" | "work sans" => &["Open Sans", "Noto Sans", "Roboto"],
+        "nunito" | "nunito sans" | "dm sans" => &["Roboto", "Open Sans", "Noto Sans"],
+        "lato" | "segoe ui" => &["Roboto", "Liberation Sans", "Noto Sans"],
+        "roboto" => &["Liberation Sans", "Noto Sans"],
+        _ => &[],
+    }
+}
+
 /// Families that are monospaced: when not installed, documents keep a monospaced substitute
 /// ([`substitutes`]) so code blocks and columns stay aligned instead of falling back to
 /// proportional Calibri.
@@ -1096,7 +1118,8 @@ impl FontDb {
     /// when it is installed or bundled, or a metric-compatible stand-in (Carlito for Calibri,
     /// Liberation Sans for Arial…), or the family PowerPoint maps it to (Liberation Sans as Arial,
     /// see `office_twin`); any other missing family is drawn in Calibri (or Carlito).
-    /// Monospaced families keep a monospaced substitute instead of falling back to Calibri.
+    /// Monospaced families keep a monospaced substitute instead of falling back to Calibri, and
+    /// well-known wide sans families an installed stand-in ([`wide_sans_stand_ins`]).
     /// DeckCraft's own default family keeps [`FontDb::face`]'s fallbacks.
     pub fn document_face(&self, family: &str, style: &str) -> Arc<FontFace> {
         if family.eq_ignore_ascii_case(FALLBACK_FAMILY) || has_metric_twin(family) || is_office_cloud_font(family) || self.has_family(family) {
@@ -1107,6 +1130,9 @@ impl FontDb {
         }
         if is_monospace_family(family) {
             return self.face(family, style);
+        }
+        if let Some(stand_in) = wide_sans_stand_ins(family).iter().find(|s| self.has_family(s)) {
+            return self.face(stand_in, style);
         }
         self.face(MISSING_FONT_FAMILY, style)
     }

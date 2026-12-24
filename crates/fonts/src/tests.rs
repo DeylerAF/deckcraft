@@ -233,6 +233,24 @@ fn faces_without_outlines_are_not_cataloged() {
 }
 
 #[test]
+fn wide_families_draw_in_an_installed_stand_in_before_calibri() {
+    // Poppins and Montserrat are wider than Carlito (Calibri's stand-in): a document that names
+    // them, without the fonts installed, draws in the first installed stand-in of its list.
+    let db = FontDb::global();
+    let calibri = db.face(MISSING_FONT_FAMILY, "Regular").family.clone();
+    for family in ["Poppins", "Montserrat", "Century Gothic", "Verdana", "Lato", "Segoe UI"] {
+        let Some(expected) = wide_sans_stand_ins(family).iter().find(|s| db.has_family(s)) else { continue };
+        if db.has_family(family) {
+            continue;
+        }
+        assert_eq!(db.document_face(family, "Regular").family, db.face(expected, "Regular").family, "{family}");
+        assert_ne!(db.document_face(family, "Regular").family, calibri, "{family} is not drawn in Calibri");
+    }
+    // A family that is not on the list keeps Calibri.
+    assert_eq!(db.document_face("Avenir Next Qqq", "Regular").family, calibri);
+}
+
+#[test]
 fn missing_document_fonts_are_drawn_in_calibri() {
     // PowerPoint draws a missing family in Calibri, whatever its panose or the theme says.
     let db = FontDb::global();
