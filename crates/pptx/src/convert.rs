@@ -1902,7 +1902,7 @@ fn shape_kind_from(k: craft_pptx::ShapeKind) -> deckcraft_model::ShapeKind {
 }
 
 fn shape_to(s: &deckcraft_model::Shape) -> craft_pptx::Shape {
-    craft_pptx::Shape {
+    let mut shape = craft_pptx::Shape {
         id: shape_id_to(s.id),
         name: s.name.clone(),
         xfrm: s.xfrm,
@@ -1931,6 +1931,23 @@ fn shape_to(s: &deckcraft_model::Shape) -> craft_pptx::Shape {
         tags: s.tags.clone(),
         raw_ext: s.raw_ext.clone(),
         diagram: s.diagram.as_ref().map(diagram_to),
+    };
+    if let (Some(_), craft_pptx::ShapeKind::Group { children, .. }) = (&shape.diagram, &mut shape.kind) {
+        say_middle(children);
+    }
+    shape
+}
+
+/// A shape's text without an anchor of its own stands in the middle here, and at the top in a file without one. The shared
+/// writer says so of every shape but those of a diagram: this says it for them.
+fn say_middle(shapes: &mut [craft_pptx::Shape]) {
+    for s in shapes {
+        if let Some(text) = s.text.as_mut().filter(|_| !s.text_box) {
+            text.body.anchor.get_or_insert(cd_text::Anchor::Middle);
+        }
+        if let craft_pptx::ShapeKind::Group { children, .. } = &mut s.kind {
+            say_middle(children);
+        }
     }
 }
 

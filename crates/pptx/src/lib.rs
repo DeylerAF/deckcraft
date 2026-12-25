@@ -12,6 +12,7 @@ mod cfb;
 mod chart_book;
 mod chart_look;
 mod convert;
+mod diagrams;
 mod effect_sounds;
 mod masters;
 mod notes_page;
@@ -1077,6 +1078,7 @@ fn patch_exported_slides(p: &Presentation, exported: &craft_pptx::Presentation, 
         && !p.slides.iter().any(|s| timing::has_timing(s))
         && !p.slides.iter().any(|s| s.notes_page.is_some())
         && !masters::needed(p)
+        && !diagrams::any(p)
     {
         return Ok(bytes);
     }
@@ -1138,6 +1140,7 @@ fn patch_exported_slides(p: &Presentation, exported: &craft_pptx::Presentation, 
         }
     }
     masters::patch(p, &pkg, &pres_path, &mut patches);
+    diagrams::patch(&pkg, &mut patches);
     if patches.is_empty() {
         return Ok(bytes);
     }

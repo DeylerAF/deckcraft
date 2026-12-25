@@ -163,7 +163,9 @@ pub(super) fn text_shape(preset: &str, x: Xfrm, lines: &[&DiagramNode], title: b
     if body.paragraphs.is_empty() {
         body.paragraphs.push(Paragraph::new(""));
     }
-    if !title {
+    // A title on its own stands in the middle of its shape, as a text without an anchor does; one with bullets, or
+    // bullets alone, begin at its top.
+    if !title || lines.len() > 1 {
         body.body.anchor = Some(deckcraft_model::text::Anchor::Top);
     }
     Shape { name: "Diagram shape".into(), xfrm: Some(x), geom: Geom::preset(preset), text: Some(body), ..Default::default() }

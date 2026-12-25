@@ -454,6 +454,17 @@ mod tests {
     }
 
     #[test]
+    fn a_title_alone_is_in_the_middle_of_its_shape_and_one_with_bullets_at_the_top() {
+        let d = Diagram { kind: "blockList".into(), nodes: mk(&[0, 1, 1, 0]), ..Default::default() };
+        let anchors: Vec<_> = layout_items(&d, Xfrm::new(0.0, 0.0, 600.0, 300.0))
+            .into_iter()
+            .filter_map(|(s, _)| s.text.map(|t| (t.paragraphs.len(), t.body.anchor)))
+            .collect();
+        // (a shape's text without an anchor is in the middle)
+        assert_eq!(anchors, [(3, Some(deckcraft_model::text::Anchor::Top)), (1, None)]);
+    }
+
+    #[test]
     fn long_words_shrink_to_fit_their_shape() {
         let d = Diagram { kind: "pyramid".into(), nodes: nodes_from_lines(["Internationalisation", "Build", "Test"]), ..Default::default() };
         let items = layout_items(&d, Xfrm::new(0.0, 0.0, 600.0, 300.0));
