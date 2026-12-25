@@ -73,14 +73,27 @@ pub fn compose(kept: &str, written: &[u8], number: u32) -> Option<Vec<u8>> {
     if !has_body && let Some(w) = body {
         tree.children.push(Node::El(w));
     }
-    let mut next = 1u32;
+    // A shape keeps its number, since a connector names the shapes it joins by theirs. One that is
+    // there a second time gets a free one.
+    let mut taken = std::collections::HashSet::new();
     walk_mut(&mut tree, &mut |e| {
         if local(&e.name) == "cNvPr" {
-            set_attr(e, "id", &next.to_string());
-            next = next.saturating_add(1);
+            let own = e.attr_local("id").and_then(|id| id.parse::<u32>().ok()).filter(|id| *id > 0);
+            if !own.is_some_and(|id| taken.insert(id)) {
+                set_attr(e, "id", "");
+            }
         }
         if local(&e.name) == "fld" && e.attrs.iter().any(|(k, v)| k == "type" && v == "slidenum") {
             set_text(e, &number.to_string());
+        }
+    });
+    let mut free = (1u32..).filter(|id| !taken.contains(id));
+    walk_mut(&mut tree, &mut |e| {
+        if local(&e.name) == "cNvPr"
+            && e.attr_local("id") == Some("")
+            && let Some(id) = free.next()
+        {
+            set_attr(e, "id", &id.to_string());
         }
     });
     let csld = page.children.iter_mut().find_map(|n| match n {
@@ -295,6 +308,25 @@ mod tests {
         unique.dedup();
         assert_eq!(all.len(), unique.len(), "shape ids unique: {all:?}");
         assert_eq!(all.len(), 4, "group, picture, body, slide number: {all:?}");
+    }
+
+    #[test]
+    fn compose_keeps_the_shapes_a_connector_joins() {
+        let shape =
+            |id: u32, name: &str| format!(r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="{name}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/></p:sp>"#);
+        let connector = r#"<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="23" name="Line"/><p:cNvCxnSpPr><a:stCxn id="21" idx="3"/><a:endCxn id="22" idx="1"/></p:cNvCxnSpPr><p:nvPr/></p:nvCxnSpPr><p:spPr/></p:cxnSp>"#;
+        let more = [shape(21, "From"), shape(22, "To"), connector.to_string(), shape(21, "Copy"), "</p:spTree>".into()].concat();
+        let root = craft_drawingml::xmlx::parse(PAGE.replacen("</p:spTree>", &more, 1).as_bytes()).expect("page");
+        let kept = keep(&root).expect("kept");
+        let page = craft_drawingml::xmlx::parse(&compose(&kept, WRITTEN.as_bytes(), 4).expect("composed")).expect("well formed");
+        let of = |name: &str| page.find_all(Local("cNvPr")).find(|e| e.attr_local("name") == Some(name)).and_then(|e| e.attr_local("id"));
+        let joined = |end: &str| page.find(Local(end)).and_then(|e| e.attr_local("id"));
+        assert!(of("From").is_some() && of("To").is_some());
+        assert_eq!((joined("stCxn"), joined("endCxn")), (of("From"), of("To")));
+        let mut all = vec![];
+        ids(&page, &mut all);
+        let unique: std::collections::HashSet<_> = all.iter().collect();
+        assert_eq!(all.len(), unique.len(), "shape ids unique: {all:?}");
     }
 
     #[test]
