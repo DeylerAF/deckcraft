@@ -127,10 +127,12 @@ impl Book {
         let mut styles = Vec::new();
         for c in &self.columns {
             styles.push(match c.format.as_deref().filter(|f| !f.is_empty() && *f != "General") {
-                Some(code) => 1 + formats.iter().position(|f| *f == code).unwrap_or_else(|| {
-                    formats.push(code);
-                    formats.len() - 1
-                }),
+                Some(code) => {
+                    1 + formats.iter().position(|f| *f == code).unwrap_or_else(|| {
+                        formats.push(code);
+                        formats.len() - 1
+                    })
+                }
                 None => 0,
             });
         }
