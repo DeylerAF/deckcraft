@@ -455,3 +455,47 @@ fn points_stand_at_categories_that_are_numbers() {
     let chart = doc.slides[0].shapes.iter().find_map(|sh| if let ShapeKind::Chart(c) = &sh.kind { Some(c) } else { None }).expect("a chart");
     assert_eq!(chart.series[0].x_values, [Some(2.0), Some(5.0), Some(9.5)]);
 }
+
+/// The chart of the first slide.
+fn first_chart(s: &Session) -> Chart {
+    let mut shapes = s.doc().expect("a presentation").doc.slides[0].shapes.iter();
+    shapes.find_map(|sh| if let ShapeKind::Chart(c) = &sh.kind { Some((**c).clone()) } else { None }).expect("a chart")
+}
+
+#[test]
+fn a_combination_begins_with_its_last_series_as_a_line() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"size": [960, 540]})).expect("new");
+    let series = json!([{"name": "A", "values": [1, 2]}, {"name": "B", "values": [3, 4]}, {"name": "C", "values": [5, 6]}]);
+    s.execute("insert.chart", &json!({"type": "combo", "categories": ["x", "y"], "series": series})).expect("a chart");
+    let kinds = |s: &Session| first_chart(s).series.iter().map(|s| s.kind).collect::<Vec<_>>();
+    let mixed = [Some(ChartType::Column), Some(ChartType::Column), Some(ChartType::Line)];
+    assert_eq!(kinds(&s), mixed);
+
+    // One made of another kind becomes the same, and the colour of the last goes to its line.
+    let red = Fill::solid(ColorRef::rgb(Rgba::rgb(200, 30, 30)));
+    let mut plain = full(ChartType::Column);
+    plain.series.iter_mut().for_each(|s| s.fill = Some(red.clone()));
+    s.execute("file.openBytes", &json!({"name": "a.pptx", "data": base64_encode(&saved(plain))})).expect("opened");
+    let id = s.doc().expect("a presentation").doc.slides[0].shapes[0].id;
+    s.execute("chart.type", &json!({"type": "combo", "id": id.0})).expect("a combination");
+    let chart = first_chart(&s);
+    let (first, last) = (chart.series.first().expect("series"), chart.series.last().expect("series"));
+    assert_eq!((first.kind, first.fill.as_ref()), (Some(ChartType::Column), Some(&red)));
+    let shown = last.line.as_ref().and_then(|l| l.fill.as_ref()).or(last.fill.as_ref());
+    assert_eq!((last.kind, shown), (Some(ChartType::Line), Some(&red)));
+}
+
+#[test]
+fn categories_of_ones_own_have_no_groups_of_the_sample() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"size": [960, 540]})).expect("new");
+    let data = json!({"type": "treemap", "categories": ["x", "y"], "series": [{"name": "A", "values": [1, 2]}]});
+    s.execute("insert.chart", &data).expect("a chart");
+    assert!(first_chart(&s).category_levels.is_empty());
+    let mut grouped = data;
+    grouped["levels"] = json!([["one", "two"]]);
+    s.execute("edit.undo", &json!({})).expect("undone");
+    s.execute("insert.chart", &grouped).expect("a chart");
+    assert_eq!(first_chart(&s).category_levels, [["one", "two"]]);
+}

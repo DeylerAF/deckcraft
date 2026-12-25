@@ -40,6 +40,8 @@ pub(super) fn chart(s: &mut Session, p: &Value) -> Result<Value> {
     let mut c = Chart::sample(kind);
     if let Some(cats) = p.get("categories").and_then(Value::as_array) {
         c.categories = cats.iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect();
+        // The groups of the sample's categories go with them.
+        c.category_levels = levels(p).unwrap_or_default();
     }
     if let Some(series) = p.get("series").and_then(Value::as_array) {
         c.series = series
@@ -52,6 +54,7 @@ pub(super) fn chart(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect();
         c.stand_at_categories();
+        c.mix();
     }
     if let Some(t) = p.get("title") {
         c.title = t.as_str().map(String::from);
@@ -60,6 +63,14 @@ pub(super) fn chart(s: &mut Session, p: &Value) -> Result<Value> {
     let rect = rect_param(p, "rect").unwrap_or(Xfrm::new(size.width * 0.15, size.height * 0.15, size.width * 0.7, size.height * 0.7));
     let id = add_shape(s, "insert.chart", Shape { xfrm: Some(rect), kind: ShapeKind::Chart(Box::new(c)), ..Default::default() }, true)?;
     Ok(json!({"id": id}))
+}
+
+/// The outer levels of the categories that a command names.
+fn levels(p: &Value) -> Option<Vec<Vec<String>>> {
+    let level = |l: &Value| {
+        l.as_array().map(|v| v.iter().map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).collect()).unwrap_or_default()
+    };
+    p.get("levels").and_then(Value::as_array).map(|a| a.iter().take(deckcraft_model::chart::MAX_LEVELS).map(level).collect())
 }
 
 #[allow(dead_code)]
@@ -78,7 +89,7 @@ fn with_chart(s: &mut Session, p: &Value, cmd: &str, f: impl Fn(&mut Chart) -> R
 /// line around a slice is no line through points.
 fn take_look_along(s: &mut deckcraft_model::chart::Series, from: ChartType, to: ChartType) {
     let kind = |chart: ChartType| if chart == ChartType::Combo { s.kind.unwrap_or(ChartType::Column) } else { chart };
-    let (from, to) = (kind(from), if to == ChartType::Combo { from } else { to });
+    let from = kind(from);
     if from.is_line_like() != to.is_line_like() {
         let line = s.line.take();
         s.marker = None;
@@ -95,13 +106,17 @@ fn take_look_along(s: &mut deckcraft_model::chart::Series, from: ChartType, to: 
 pub(super) fn chart_type_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let k = chart_type(str_param(p, "type").unwrap_or("column"));
     with_chart(s, p, "chart.type", |c| {
-        c.series.iter_mut().for_each(|s| take_look_along(s, c.kind, k));
+        let from = std::mem::replace(&mut c.kind, k);
+        c.mix();
+        c.series.iter_mut().for_each(|s| {
+            let to = if k == ChartType::Combo { s.kind.unwrap_or(ChartType::Column) } else { k };
+            take_look_along(s, from, to);
+        });
         let newer = matches!(k, ChartType::Waterfall | ChartType::Histogram | ChartType::Pareto | ChartType::BoxWhisker);
         // A file says nothing of lines behind slices.
-        if newer || matches!(c.kind, ChartType::Pie | ChartType::Doughnut) {
+        if newer || matches!(from, ChartType::Pie | ChartType::Doughnut) {
             c.gridlines = true;
         }
-        c.kind = k;
         if c.series.iter().all(|s| s.x_values.is_empty()) {
             c.stand_at_categories();
         }
@@ -144,14 +159,7 @@ pub(super) fn chart_data(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect()
     });
-    let levels: Option<Vec<Vec<String>>> = p.get("levels").and_then(Value::as_array).map(|a| {
-        a.iter()
-            .take(deckcraft_model::chart::MAX_LEVELS)
-            .map(|l| {
-                l.as_array().map(|v| v.iter().map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).collect()).unwrap_or_default()
-            })
-            .collect()
-    });
+    let levels = levels(p);
     with_chart(s, p, "chart.data", |c| {
         if let Some(cs) = &cats {
             c.categories = cs.clone();

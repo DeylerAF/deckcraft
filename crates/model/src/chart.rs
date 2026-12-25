@@ -597,13 +597,20 @@ impl Chart {
             });
         }
         c.vary_colors = n_series == 1;
-        if kind == ChartType::Combo {
-            // Columns with the last series as a line, as PowerPoint's combo starts.
-            for (i, s) in c.series.iter_mut().enumerate() {
-                s.kind = Some(if i + 1 == n_series { ChartType::Line } else { ChartType::Column });
-            }
-        }
+        c.mix();
         c
+    }
+
+    /// Makes the last series of a combo chart a line and those before it columns, as PowerPoint's
+    /// combo starts, where none has a type of its own yet.
+    pub fn mix(&mut self) {
+        if self.kind != ChartType::Combo || self.series.iter().any(|s| s.kind.is_some()) {
+            return;
+        }
+        let last = self.series.len().saturating_sub(1);
+        for (i, s) in self.series.iter_mut().enumerate() {
+            s.kind = Some(if i > 0 && i == last { ChartType::Line } else { ChartType::Column });
+        }
     }
     /// A series' own chart type: its own in a combo chart (columns when it names none), else the
     /// chart's.
