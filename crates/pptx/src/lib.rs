@@ -9,6 +9,8 @@
 
 mod audio;
 mod cfb;
+mod chart_book;
+mod chart_look;
 mod convert;
 mod effect_sounds;
 mod masters;

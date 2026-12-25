@@ -73,7 +73,7 @@ enum Paint {
     Pattern(String, Rgba, Rgba),
     /// `a:noFill`: only the outline, if any, shows.
     Nothing,
-    /// A line series' legend key: its colour and width, and whether it carries a marker.
+    /// The legend key of a line or of points: the colour, the line's width (none for points on their own), and whether it carries a marker.
     Line(Rgba, f64, bool),
 }
 
@@ -106,8 +106,10 @@ fn fill_with(ctx: &mut RenderContext, p: &Paint, r: Rect, m: Affine) {
             p.line_to((r.x1, mid));
             ctx.set_transform(m);
             ctx.set_paint(color(*c, 1.0));
-            ctx.set_stroke(kurbo::Stroke::new(width.min(r.height() * 0.4)));
-            ctx.stroke_path(&p);
+            if *width > 0.0 {
+                ctx.set_stroke(kurbo::Stroke::new(width.min(r.height() * 0.4)));
+                ctx.stroke_path(&p);
+            }
             if *marker {
                 ctx.fill_path(&kurbo::Circle::new(((r.x0 + r.x1) / 2.0, mid), r.height() * 0.3).to_path(0.1));
             }
@@ -182,6 +184,29 @@ pub(crate) fn series_line(ctx: &Ctx, c: &Chart, i: usize, s: &deckcraft_model::c
     }
 }
 
+/// How wide the line of a series is, in points.
+pub(crate) fn line_width(s: &deckcraft_model::chart::Series) -> f64 {
+    s.line.as_ref().and_then(|l| l.width).filter(|w| w.is_finite() && *w > 0.0).unwrap_or(2.25).clamp(0.25, 20.0)
+}
+
+/// Whether a line runs through the points of a series of kind `k`. Bubbles have none, and the line of a
+/// scatter series is there unless the series says it has none.
+fn joined(k: ChartType, s: &deckcraft_model::chart::Series) -> bool {
+    match k {
+        ChartType::Bubble => false,
+        _ => !matches!(s.line.as_ref().and_then(|l| l.fill.as_ref()), Some(Fill::None)),
+    }
+}
+
+/// Whether the points of a series of kind `k` have markers.
+pub(crate) fn marked(k: ChartType, s: &deckcraft_model::chart::Series) -> bool {
+    match s.marker.as_deref() {
+        Some("none") => false,
+        Some(_) => matches!(k, ChartType::Line | ChartType::LineMarkers | ChartType::StackedLine | ChartType::Scatter | ChartType::Radar),
+        None => matches!(k, ChartType::LineMarkers | ChartType::Scatter),
+    }
+}
+
 /// A category label on two lines, split at its middle space or dash ("03.11.2025 - 09.11.2025").
 fn split_label(name: &str) -> String {
     let chars: Vec<char> = name.chars().collect();
@@ -240,12 +265,14 @@ fn fmt_num(v: f64) -> String {
 }
 
 /// A scatter or bubble chart's value x axis (min, max, major unit): one scale over every series'
-/// x values, from zero when they're all positive. `None` for other charts and when there are no x values.
+/// x values, from zero when they're all positive; a series without any has its points at 1, 2, 3… `None` for other charts.
 fn value_x_scale(c: &Chart, max_intervals: usize) -> Option<(f64, f64, f64)> {
     if c.series.is_empty() || !c.series.iter().all(|s| matches!(c.series_kind(s), ChartType::Scatter | ChartType::Bubble)) {
         return None;
     }
     let xs = c.series.iter().flat_map(|s| s.x_values.iter().flatten().copied()).filter(|v| v.is_finite());
+    let numbered = c.series.iter().filter(|s| s.x_values.iter().flatten().next().is_none() && !s.values.is_empty());
+    let xs = xs.chain(numbered.flat_map(|s| [1.0, s.values.len() as f64]));
     let (lo, hi) = xs.fold(None, |r: Option<(f64, f64)>, v| Some(r.map_or((v, v), |(a, b)| (a.min(v), b.max(v)))))?;
     Some(axis_scale(lo.min(0.0), hi, None, None, None, max_intervals, false))
 }
@@ -342,13 +369,23 @@ pub fn default_text_color() -> ColorRef {
     ColorRef::scheme(SchemeSlot::Tx1).with(ColorTransform::LumMod(65000)).with(ColorTransform::LumOff(35000))
 }
 
+/// A part of the theme's text colour, in thousandths of a percent of its light, with the rest of it white: the grey of the lines.
+pub(crate) fn grey(rctx: &Ctx, part: i32) -> Rgba {
+    rctx.color(&ColorRef::scheme(SchemeSlot::Tx1).with(ColorTransform::LumMod(part)).with(ColorTransform::LumOff(100_000 - part)), None)
+}
+
+/// What shows between slices and around bubbles: the theme's background.
+fn edge(rctx: &Ctx) -> Rgba {
+    rctx.color(&ColorRef::scheme(SchemeSlot::Bg1), None)
+}
+
 fn draw_inner(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, frame: ChartFrame<'_>) {
     let ChartFrame { transform: m, width: w, height: h, boxes } = frame;
     // Text without a colour of its own takes PowerPoint's default, the theme's text colour at
     // lumMod 65 % / lumOff 35 % (595959 on a light theme, light grey on a dark one), so a chart
     // on a dark theme is readable (a fixed grey used to vanish there).
     let text_col = rctx.color(c.text_color.as_ref().unwrap_or(&default_text_color()), None);
-    let grid_col = Rgba::rgb(0xD9, 0xD9, 0xD9);
+    let grid_col = grey(rctx, 15_000);
     if let Some(f) = &c.chart_fill {
         crate::paint::fill_path(
             ctx,
@@ -479,12 +516,15 @@ fn draw_inner(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, frame: ChartFrame<
     // forecast keep the old band.
     let (back, fwd) = forecast_pad(c);
     let nspan = ncat as f64 + back + fwd;
-    let band = if horiz { plot.height() / nspan } else { plot.width() / nspan };
+    // An area chart starts and ends at the edges of its plot; everything else stands in the middle of its band.
+    let areas = !c.series.is_empty() && c.series.iter().all(|s| is_area(c.series_kind(s)));
+    let lead = if areas && nspan > 1.0 { 0.5 } else { 0.0 };
+    let band = if horiz { plot.height() } else { plot.width() } / (nspan - 2.0 * lead);
     // Where category `i`'s band starts along its axis: left to right, or bottom to top on a
     // horizontal bar chart, unless the axis is reversed. The forecast's empty slots stay on
     // their own side of the data.
     let backwards = horiz != c.cat_reversed;
-    let slot = |i: usize| if backwards { ncat.saturating_sub(i + 1) as f64 + fwd } else { i as f64 + back };
+    let slot = |i: usize| if backwards { ncat.saturating_sub(i + 1) as f64 + fwd } else { i as f64 + back } - lead;
     // Scatter and bubble charts have a value x axis: one scale over every series' x values, with its
     // own tick labels in place of category names.
     let xscale = if horiz { None } else { value_x_scale(c, (plot.width() / (base * 2.5)).floor().clamp(2.0, 12.0) as usize) };
@@ -514,6 +554,7 @@ fn draw_inner(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, frame: ChartFrame<
             ncat,
             bar_kind,
             waterfall,
+            backwards,
             slot: &slot,
             to_v: &to_v,
             to_axis: &to_axis,
@@ -539,14 +580,13 @@ fn draw_inner(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, frame: ChartFrame<
             slot: &slot,
             to_x: &to_x,
             to_axis: &to_axis,
-            zero,
             base,
             text_color: text_col,
             error_marks: &mut err_marks,
         },
     );
     // A category position (0-based, fractional) as a slot, the way `slot` places the bars.
-    let slot_at = |x: f64| if backwards { ncat as f64 - 1.0 - x + fwd } else { x + back };
+    let slot_at = |x: f64| if backwards { ncat as f64 - 1.0 - x + fwd } else { x + back } - lead;
     draw_trendlines(ctx, rctx, c, m, TrendlineLayout { plot, band, slot: &slot_at, xscale, ncat, horiz, base, text_col, to_axis: &to_axis });
     if !err_marks.is_empty() {
         let mut p = BezPath::new();
@@ -577,7 +617,7 @@ fn draw_inner(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, frame: ChartFrame<
         ax.line_to((plot.x1, zero));
     }
     ctx.set_transform(m);
-    ctx.set_paint(color(Rgba::rgb(0xBF, 0xBF, 0xBF), 1.0));
+    ctx.set_paint(color(grey(rctx, 25_000), 1.0));
     ctx.set_stroke(kurbo::Stroke::new(0.75));
     ctx.stroke_path(&ax);
 }
@@ -631,7 +671,11 @@ fn draw_legend(ctx: &mut RenderContext, draw: &LegendDraw<'_, '_>, mut area: Rec
     let (origin, plot_area) = legend_layout(pos, size, area, base, c.legend_overlay);
     area = plot_area;
     let (mut x, mut y) = (origin.x, origin.y);
-    for ((name, paint, outline), (sz, bold, col)) in legend_items.iter().zip(&styles) {
+    let mut entries: Vec<_> = legend_items.iter().zip(&styles).collect();
+    if names_last_first(c.kind, vertical) {
+        entries.reverse();
+    }
+    for ((name, paint, outline), (sz, bold, col)) in entries {
         let (sz, bold, col) = (*sz, *bold, *col);
         let key = Rect::new(x, y + sz * 0.3, x + sz * 0.7, y + sz);
         fill_with(ctx, paint, key, m);
@@ -659,6 +703,12 @@ fn draw_legend(ctx: &mut RenderContext, draw: &LegendDraw<'_, '_>, mut area: Rec
     area
 }
 
+/// Whether a legend names the last series first. Bars side by side go up from the first series, and so
+/// does whatever is stacked upwards: a list that is read downwards names them as they stand.
+fn names_last_first(kind: ChartType, vertical: bool) -> bool {
+    kind == ChartType::Bar || vertical && kind.stacked() && !kind.horizontal()
+}
+
 fn build_legend_items(rctx: &Ctx, c: &Chart, pie: bool, waterfall: bool) -> Vec<(String, Paint, Option<(Rgba, f64)>)> {
     if waterfall {
         ["Increase", "Decrease", "Total"].iter().enumerate().map(|(i, n)| (n.to_string(), Paint::Color(series_color(rctx, c, i)), None)).collect()
@@ -678,12 +728,12 @@ fn build_legend_items(rctx: &Ctx, c: &Chart, pie: bool, waterfall: bool) -> Vec<
                 let k = c.series_kind(s);
                 let line = !k.is_bar_like() && !matches!(k, ChartType::Area | ChartType::StackedArea | ChartType::FilledRadar);
                 if matches!(k, ChartType::Line | ChartType::LineMarkers | ChartType::StackedLine | ChartType::Radar) {
-                    let lw = s.line.as_ref().and_then(|l| l.width).filter(|w| w.is_finite() && *w > 0.0).unwrap_or(2.25).clamp(0.25, 20.0);
-                    (
-                        s.name.clone(),
-                        Paint::Line(series_line(rctx, c, i, s), lw, k == ChartType::LineMarkers || (k == ChartType::Radar && s.marker.is_some())),
-                        None,
-                    )
+                    (s.name.clone(), Paint::Line(series_line(rctx, c, i, s), line_width(s), marked(k, s)), None)
+                } else if k == ChartType::Scatter {
+                    let width = if joined(k, s) { line_width(s) } else { 0.0 };
+                    (s.name.clone(), Paint::Line(series_line(rctx, c, i, s), width, marked(k, s)), None)
+                } else if k == ChartType::Bubble {
+                    (s.name.clone(), Paint::Color(bubble_color(rctx, c, i, s)), None)
                 } else if line {
                     (s.name.clone(), Paint::Color(series_line(rctx, c, i, s)), None)
                 } else if k.is_bar_like() {
@@ -758,7 +808,7 @@ fn draw_gridlines(ctx: &mut RenderContext, draw: &GridlineDrawing<'_, '_>) {
             }
         }
         ctx.set_transform(m);
-        ctx.set_paint(color(Rgba::rgb(0xF2, 0xF2, 0xF2), 1.0));
+        ctx.set_paint(color(grey(rctx, 5_000), 1.0));
         ctx.set_stroke(kurbo::Stroke::new(0.75));
         ctx.stroke_path(&g);
     }
@@ -901,7 +951,7 @@ fn draw_axis_titles(ctx: &mut RenderContext, rctx: &Ctx, draw: &AxisTitleDrawing
     let band_h = base * 1.6;
     if let Some(t) = bottom_title.filter(|t| !t.is_empty()) {
         let r = Rect::new(area.x0, area.y1 - band_h, area.x1, area.y1);
-        label(ctx, rctx, m, t, r, LabelStyle { size: base, align: Align::Center, anchor: Anchor::Bottom, col: text_col, bold: true });
+        label(ctx, rctx, m, t, r, LabelStyle { size: base, align: Align::Center, anchor: Anchor::Bottom, col: text_col, bold: false });
         area.y1 -= band_h + base * 0.3;
     }
     if let Some(t) = left_title.filter(|t| !t.is_empty()) {
@@ -914,7 +964,7 @@ fn draw_axis_titles(ctx: &mut RenderContext, rctx: &Ctx, draw: &AxisTitleDrawing
             turned,
             t,
             Rect::new(-half, -band_h / 2.0, half, band_h / 2.0),
-            LabelStyle { size: base, align: Align::Center, anchor: Anchor::Middle, col: text_col, bold: true },
+            LabelStyle { size: base, align: Align::Center, anchor: Anchor::Middle, col: text_col, bold: false },
         );
         area.x0 += band_h + base * 0.3;
     }
@@ -931,6 +981,8 @@ struct BarDrawing<'a, 'ctx> {
     ncat: usize,
     bar_kind: Option<ChartType>,
     waterfall: bool,
+    /// The categories run from right to left, or from the bottom up, and so do the bars of each.
+    backwards: bool,
     slot: &'a dyn Fn(usize) -> f64,
     to_v: &'a dyn Fn(f64) -> f64,
     to_axis: &'a dyn Fn(bool, f64) -> f64,
@@ -948,100 +1000,121 @@ struct LineDrawing<'a, 'ctx> {
     slot: &'a dyn Fn(usize) -> f64,
     to_x: &'a dyn Fn(f64) -> Option<f64>,
     to_axis: &'a dyn Fn(bool, f64) -> f64,
-    zero: f64,
     base: f64,
     text_color: Rgba,
     error_marks: &'a mut Vec<(f64, f64, f64, f64, bool)>,
+}
+
+/// The points of one series where they are drawn, from the first to the last.
+#[derive(Default)]
+struct Plotted {
+    points: Vec<Point>,
+    /// The lower edge of an area: the zero line, or the top of what it is stacked on.
+    foot: Vec<Point>,
+    /// Each point's own value (not the stacked total), for its data label.
+    values: Vec<f64>,
+    /// How wide the bubble of each point is, from its middle to its edge.
+    radii: Vec<f64>,
+}
+
+fn is_area(kind: ChartType) -> bool {
+    matches!(kind, ChartType::Area | ChartType::StackedArea)
+}
+
+/// The size of point `i` of a bubble series: one that gives none has bubbles of the same size.
+fn bubble_size(s: &deckcraft_model::chart::Series, i: usize) -> f64 {
+    let own = if s.sizes.is_empty() { Some(1.0) } else { s.sizes.get(i).copied().flatten() };
+    own.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+}
+
+/// Where the points of series `s` of kind `kind` stand. `totals` holds what is stacked so far at each category.
+fn plot_series(draw: &mut LineDrawing<'_, '_>, s: &deckcraft_model::chart::Series, kind: ChartType, totals: &mut [f64], largest: f64) -> Plotted {
+    let c = draw.chart;
+    let (plot, band) = (draw.plot, draw.band);
+    let sec = c.on_secondary(s);
+    let stats = s.error_bars.as_ref().map(|e| (e, deckcraft_model::chart::SeriesStats::of(&s.values)));
+    // Whether the series has any x value, found once rather than per point.
+    let any_x = s.x_values.iter().flatten().next().is_some();
+    // An area falls to zero where a value is missing; a line has nothing there.
+    let gap = (is_area(kind) && s.values.iter().flatten().next().is_some()).then_some(0.0);
+    let mut out = Plotted::default();
+    for i in 0..draw.category_count {
+        let Some(own) = s.values.get(i).copied().flatten().or(gap) else { continue };
+        let (from, v) = match totals.get_mut(i).filter(|_| kind.stacked()) {
+            Some(total) => {
+                let from = *total;
+                *total += own;
+                (from, *total)
+            }
+            None => (0.0, own),
+        };
+        let x = match kind {
+            ChartType::Scatter | ChartType::Bubble => {
+                match (s.x_values.get(i).copied().flatten().and_then(draw.to_x), any_x) {
+                    (Some(x), _) => x,
+                    // No x values at all: the points are numbered 1, 2, 3...
+                    (None, false) => (draw.to_x)(i as f64 + 1.0).unwrap_or(plot.x0 + band * ((draw.slot)(i) + 0.5)),
+                    (None, true) => continue,
+                }
+            }
+            _ => plot.x0 + band * ((draw.slot)(i) + 0.5),
+        };
+        if let Some((e, (lo, hi))) = stats.as_ref().and_then(|(e, st)| Some((e, e.range_in(st, i, v)?))) {
+            draw.error_marks.push((x, (draw.to_axis)(sec, lo), (draw.to_axis)(sec, hi), draw.base * 0.4, e.end_cap));
+        }
+        out.points.push(Point::new(x, (draw.to_axis)(sec, v)));
+        out.values.push(own);
+        if is_area(kind) {
+            out.foot.push(Point::new(x, (draw.to_axis)(sec, from)));
+        }
+        if kind == ChartType::Bubble {
+            // The areas go by the sizes, and the largest one takes a quarter of the plot's shorter side.
+            out.radii.push((bubble_size(s, i) / largest).sqrt() * plot.width().min(plot.height()) / 8.0);
+        }
+    }
+    out
 }
 
 fn draw_lines(ctx: &mut RenderContext, draw: &mut LineDrawing<'_, '_>) {
     let c = draw.chart;
     let rctx = draw.rctx;
     let m = draw.transform;
-    let plot = draw.plot;
-    let ncat = draw.category_count;
-    let band = draw.band;
-    let slot = draw.slot;
-    let to_x = draw.to_x;
-    let to_axis = draw.to_axis;
-    let zero = draw.zero;
     let base = draw.base;
-    let err_marks = &mut draw.error_marks;
-    let mut acc = vec![0.0; ncat];
+    let mut totals = vec![0.0; draw.category_count];
+    // Bubbles are compared over the whole chart, not within their series.
+    let bubbles = c.series.iter().filter(|s| c.series_kind(s) == ChartType::Bubble);
+    let largest = bubbles.flat_map(|s| (0..s.values.len()).map(|i| bubble_size(s, i))).fold(f64::MIN_POSITIVE, f64::max);
     for (si, s) in c.series.iter().enumerate() {
         let kind = c.series_kind(s);
         if kind.is_bar_like() || kind == ChartType::Stock {
             continue;
         }
-        let sec = c.on_secondary(s);
-        let stacked = kind.stacked();
-        let area_kind = matches!(kind, ChartType::Area | ChartType::StackedArea | ChartType::FilledRadar);
+        let area_kind = matches!(kind, ChartType::Area | ChartType::StackedArea | ChartType::FilledRadar | ChartType::Bubble);
         let col = if area_kind { series_fill(rctx, c, si, Some(s)) } else { series_line(rctx, c, si, s) };
-        let series_stats = s.error_bars.as_ref().map(|_| deckcraft_model::chart::SeriesStats::of(&s.values));
-        let mut pts = vec![];
-        // Each point's own value (not the stacked total), for its data label.
-        let mut values = vec![];
-        // Whether the series has any x value, found once rather than per point.
-        let any_x = s.x_values.iter().flatten().next().is_some();
-        for i in 0..ncat {
-            let Some(v) = s.values.get(i).copied().flatten() else { continue };
-            let own = v;
-            let v = if stacked {
-                let base_v = acc.get(i).copied().unwrap_or(0.0);
-                if let Some(a) = acc.get_mut(i) {
-                    *a += v;
-                }
-                base_v + v
-            } else {
-                v
-            };
-            let x = match kind {
-                ChartType::Scatter | ChartType::Bubble => {
-                    match (s.x_values.get(i).copied().flatten().and_then(to_x), any_x) {
-                        (Some(x), _) => x,
-                        // No x values at all: the points are numbered 1, 2, 3...
-                        (None, false) => to_x(i as f64 + 1.0).unwrap_or(plot.x0 + band * (slot(i) + 0.5)),
-                        (None, true) => continue,
-                    }
-                }
-                _ => plot.x0 + band * (slot(i) + 0.5),
-            };
-            if let Some((lo, hi)) = s.error_bars.as_ref().and_then(|e| series_stats.as_ref().and_then(|st| e.range_in(st, i, v))) {
-                err_marks.push((x, to_axis(sec, lo), to_axis(sec, hi), base * 0.4, s.error_bars.as_ref().is_some_and(|e| e.end_cap)));
-            }
-            pts.push(Point::new(x, to_axis(sec, v)));
-            values.push(own);
-        }
+        let Plotted { points: pts, foot, values, radii } = plot_series(draw, s, kind, &mut totals, largest);
         if pts.is_empty() {
             continue;
         }
-        let p = if s.smooth && !area_kind && pts.len() > 2 { smooth_path(&pts) } else { polyline(&pts) };
         ctx.set_transform(m);
-        if area_kind {
-            let mut a = p.clone();
-            if let (Some(l), Some(f)) = (pts.last(), pts.first()) {
-                a.line_to((l.x, zero));
-                a.line_to((f.x, zero));
-                a.close_path();
-            }
-            ctx.set_paint(color(col, 0.85));
-            ctx.fill_path(&a);
-        } else if kind != ChartType::Scatter {
-            let lw = s.line.as_ref().and_then(|l| l.width).filter(|w| w.is_finite() && *w > 0.0).unwrap_or(2.25).clamp(0.25, 20.0);
-            ctx.set_paint(color(col, 1.0));
-            ctx.set_stroke(kurbo::Stroke::new(lw).with_join(kurbo::Join::Round).with_caps(kurbo::Cap::Round));
-            ctx.stroke_path(&p);
+        ctx.set_paint(color(col, 1.0));
+        if is_area(kind) {
+            let mut outline = polyline(&pts);
+            foot.iter().rev().for_each(|q| outline.line_to(*q));
+            outline.close_path();
+            ctx.fill_path(&outline);
+        } else if joined(kind, s) {
+            let line = if s.smooth && pts.len() > 2 { smooth_path(&pts) } else { polyline(&pts) };
+            ctx.set_stroke(kurbo::Stroke::new(line_width(s)).with_join(kurbo::Join::Round).with_caps(kurbo::Cap::Round));
+            ctx.stroke_path(&line);
         }
-        if matches!(kind, ChartType::LineMarkers | ChartType::Scatter | ChartType::Bubble) {
-            ctx.set_paint(color(col, 1.0));
-            for q in &pts {
-                ctx.fill_path(&kurbo::Circle::new(*q, 3.5).to_path(0.1));
-            }
+        if kind == ChartType::Bubble {
+            draw_bubbles(ctx, bubble_color(rctx, c, si, s), edge(rctx), &pts, &radii);
+        } else if marked(kind, s) {
+            pts.iter().for_each(|q| ctx.fill_path(&kurbo::Circle::new(*q, 3.5).to_path(0.1)));
         }
-        // A line series that asks for value labels (`c:dLbls/c:showVal`) shows each point's value
-        // just above it, as bars do theirs (#2066). Area series keep none (theirs sit inside the
-        // area), and scatter and bubble series, which also come here, are left as they were.
-        if matches!(kind, ChartType::Line | ChartType::LineMarkers | ChartType::StackedLine) && c.series_data_labels(s) {
+        // A series that asks for value labels (`c:dLbls/c:showVal`) shows each point's value just
+        // above it, as bars do theirs (#2066). Area series keep none (theirs sit inside the area).
+        if !is_area(kind) && c.series_data_labels(s) {
             let gap = base * 0.3 + 3.5;
             for (q, v) in pts.iter().zip(&values) {
                 label(
@@ -1054,6 +1127,26 @@ fn draw_lines(ctx: &mut RenderContext, draw: &mut LineDrawing<'_, '_>) {
                 );
             }
         }
+    }
+}
+
+/// The colour of the bubbles of series `i`: one of their own says how much of what is behind shows through.
+fn bubble_color(ctx: &Ctx, c: &Chart, i: usize, s: &deckcraft_model::chart::Series) -> Rgba {
+    let col = series_fill(ctx, c, i, Some(s));
+    if s.fill.is_some() { col } else { Rgba { a: (f64::from(col.a) * 0.75).round() as u8, ..col } }
+}
+
+/// The bubbles of one series, the largest first.
+fn draw_bubbles(ctx: &mut RenderContext, col: Rgba, edge: Rgba, points: &[Point], radii: &[f64]) {
+    let mut bubbles: Vec<(&Point, f64)> = points.iter().zip(radii.iter().copied()).filter(|(_, r)| *r > 0.0).collect();
+    bubbles.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for (q, r) in bubbles {
+        let circle = kurbo::Circle::new(*q, r).to_path(0.1);
+        ctx.set_paint(color(col, 1.0));
+        ctx.fill_path(&circle);
+        ctx.set_paint(color(edge, 1.0));
+        ctx.set_stroke(kurbo::Stroke::new(0.75));
+        ctx.stroke_path(&circle);
     }
 }
 
@@ -1112,7 +1205,8 @@ fn draw_bars(ctx: &mut RenderContext, draw: &BarDrawing<'_, '_>) -> Vec<(f64, f6
             for (bi, (si, s)) in bars.iter().enumerate() {
                 let sec = c.on_secondary(s);
                 let v = s.values.get(i).copied().flatten().unwrap_or(0.0) / total;
-                let start = band * slot(i) + (band - group) / 2.0 + if stacked { 0.0 } else { step * bi as f64 };
+                let place = if draw.backwards { ns - 1 - bi } else { bi };
+                let start = band * slot(i) + (band - group) / 2.0 + if stacked { 0.0 } else { step * place as f64 };
                 let (a, b) = if waterfall {
                     waterfall_bars.get(i).copied().unwrap_or_default()
                 } else if stacked {
@@ -1172,30 +1266,27 @@ fn draw_bars(ctx: &mut RenderContext, draw: &BarDrawing<'_, '_>) -> Vec<(f64, f6
                     }
                 }
                 if let Some(t) = bar_data_label(c, s, i) {
-                    let lr = if horiz {
-                        Rect::new(r.x1 + 2.0, r.y0, r.x1 + 40.0, r.y1)
-                    } else {
-                        Rect::new(r.x0 - 10.0, r.y0 - base * 1.4, r.x1 + 10.0, r.y0)
-                    };
-                    label(
-                        ctx,
-                        rctx,
-                        m,
-                        &t,
-                        lr,
-                        LabelStyle {
-                            size: base * 0.9,
-                            align: if horiz { Align::Left } else { Align::Center },
-                            anchor: if horiz { Anchor::Middle } else { Anchor::Bottom },
-                            col: text_col,
-                            bold: false,
-                        },
-                    );
+                    let (lr, align, anchor) = bar_label_place(r, horiz, stacked, v < 0.0, base);
+                    label(ctx, rctx, m, &t, lr, LabelStyle { size: base * 0.9, align, anchor, col: text_col, bold: false });
                 }
             }
         }
     }
     err_marks
+}
+
+/// Where the label of bar `r` goes: in its middle when bars stand on it, else beyond its end.
+fn bar_label_place(r: Rect, horiz: bool, stacked: bool, below_zero: bool, base: f64) -> (Rect, Align, Anchor) {
+    match (stacked, horiz, below_zero) {
+        (true, _, _) => {
+            let c = r.center();
+            (Rect::new(c.x - 40.0, c.y - base, c.x + 40.0, c.y + base), Align::Center, Anchor::Middle)
+        }
+        (_, true, false) => (Rect::new(r.x1 + 2.0, r.y0, r.x1 + 40.0, r.y1), Align::Left, Anchor::Middle),
+        (_, true, true) => (Rect::new(r.x0 - 40.0, r.y0, r.x0 - 2.0, r.y1), Align::Right, Anchor::Middle),
+        (_, false, false) => (Rect::new(r.x0 - 10.0, r.y0 - base * 1.4, r.x1 + 10.0, r.y0), Align::Center, Anchor::Bottom),
+        (_, false, true) => (Rect::new(r.x0 - 10.0, r.y1, r.x1 + 10.0, r.y1 + base * 1.4), Align::Center, Anchor::Top),
+    }
 }
 
 fn bar_data_label(c: &Chart, s: &deckcraft_model::chart::Series, i: usize) -> Option<String> {
@@ -1224,55 +1315,73 @@ mod bar_label_tests {
 }
 
 fn draw_pie(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rect, base: f64, text_col: Rgba) {
-    let Some(s) = c.series.first() else { return };
+    let r = (area.width().min(area.height()) / 2.0) * 0.95;
+    let doughnut = c.kind == ChartType::Doughnut;
+    let hole = if doughnut { c.hole_size.clamp(0.1, 0.9) } else { 0.0 };
+    // A doughnut has a ring for each series, the first one inside; a pie shows the first series only.
+    let rings: Vec<&deckcraft_model::chart::Series> = c.series.iter().take(if doughnut { usize::MAX } else { 1 }).collect();
+    let wide = r * (1.0 - hole) / rings.len().max(1) as f64;
+    for (k, s) in rings.into_iter().enumerate() {
+        let inner = r * hole + wide * k as f64;
+        draw_ring(
+            ctx,
+            &RingDrawing { rctx, chart: c, transform: m, centre: area.center(), inner, outer: inner + wide, base, text_color: text_col },
+            s,
+        );
+    }
+}
+
+struct RingDrawing<'a, 'ctx> {
+    rctx: &'a Ctx<'ctx>,
+    chart: &'a Chart,
+    transform: Affine,
+    centre: Point,
+    /// From the middle to where its slices begin (0 in a pie) and end.
+    inner: f64,
+    outer: f64,
+    base: f64,
+    text_color: Rgba,
+}
+
+fn draw_ring(ctx: &mut RenderContext, draw: &RingDrawing<'_, '_>, s: &deckcraft_model::chart::Series) {
+    let (c, rctx, m, cen) = (draw.chart, draw.rctx, draw.transform, draw.centre);
     let vals: Vec<f64> = s.values.iter().map(|v| v.unwrap_or(0.0).max(0.0)).collect();
     let total: f64 = vals.iter().sum();
     if total <= 0.0 {
         return;
     }
-    let r = (area.width().min(area.height()) / 2.0) * 0.95;
-    let cen = area.center();
+    let at = |angle: f64, r: f64| Point::new(cen.x + r * angle.cos(), cen.y + r * angle.sin());
     let mut a0 = -std::f64::consts::FRAC_PI_2;
     for (i, v) in vals.iter().enumerate() {
         let sweep = v / total * std::f64::consts::TAU;
         let mut p = BezPath::new();
-        p.move_to(cen);
-        let arc = kurbo::Arc::new(cen, (r, r), a0, sweep, 0.0);
-        p.line_to(Point::new(cen.x + r * a0.cos(), cen.y + r * a0.sin()));
-        p.extend(arc.append_iter(0.1));
+        p.move_to(at(a0, draw.inner));
+        p.line_to(at(a0, draw.outer));
+        p.extend(kurbo::Arc::new(cen, (draw.outer, draw.outer), a0, sweep, 0.0).append_iter(0.1));
+        if draw.inner > 0.0 {
+            p.line_to(at(a0 + sweep, draw.inner));
+            p.extend(kurbo::Arc::new(cen, (draw.inner, draw.inner), a0 + sweep, -sweep, 0.0).append_iter(0.1));
+        }
         p.close_path();
         ctx.set_transform(m);
-        let col = pie_slice_color(rctx, c, Some(s), i);
-        ctx.set_paint(color(col, 1.0));
+        ctx.set_paint(color(pie_slice_color(rctx, c, Some(s), i), 1.0));
         ctx.fill_path(&p);
-        ctx.set_paint(color(Rgba::WHITE, 1.0));
+        ctx.set_paint(color(edge(rctx), 1.0));
         ctx.set_stroke(kurbo::Stroke::new(1.0));
         ctx.stroke_path(&p);
         if c.series_data_labels(s) {
-            let mid = a0 + sweep / 2.0;
-            let lp = Point::new(cen.x + r * 0.65 * mid.cos(), cen.y + r * 0.65 * mid.sin());
+            let middle = if draw.inner > 0.0 { (draw.inner + draw.outer) / 2.0 } else { draw.outer * 0.65 };
+            let lp = at(a0 + sweep / 2.0, middle);
             label(
                 ctx,
                 rctx,
                 m,
                 &c.data_label(s, *v),
                 Rect::new(lp.x - 30.0, lp.y - 10.0, lp.x + 30.0, lp.y + 10.0),
-                LabelStyle {
-                    size: base,
-                    align: Align::Center,
-                    anchor: Anchor::Middle,
-                    // On the slices themselves: white, unless the chart's text was given a colour.
-                    col: if c.text_color.is_some() { text_col } else { Rgba::WHITE },
-                    bold: false,
-                },
+                LabelStyle { size: draw.base, align: Align::Center, anchor: Anchor::Middle, col: draw.text_color, bold: false },
             );
         }
         a0 += sweep;
-    }
-    if c.kind == ChartType::Doughnut {
-        ctx.set_transform(m);
-        ctx.set_paint(color(Rgba::WHITE, 1.0));
-        ctx.fill_path(&kurbo::Circle::new(cen, r * c.hole_size.clamp(0.1, 0.9)).to_path(0.1));
     }
 }
 

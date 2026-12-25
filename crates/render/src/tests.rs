@@ -320,8 +320,9 @@ fn trendlines_draw_through_the_points_with_a_label() {
         .filter(|(a, b)| a[0] < 50 && a[1] < 50 && a[2] < 50 && b[0] as i32 - a[0] as i32 > 20)
         .count();
     assert!(dark > 40, "dashed trendline ink {dark}");
-    // A scatter fit uses the real x values and still paints the dash.
+    // A scatter fit uses the real x values and still paints the dash (over no line between the points, which would run under it).
     let mut scatter = trend_chart("Scatter", ChartType::Scatter, &[2.0, 4.0, 6.0, 8.0], trend_line(TrendlineType::Linear), 10.0);
+    scatter.series[0].line = Some(deckcraft_model::style::Line::none());
     scatter.series[0].x_values = (1..=4).map(|x| Some(x as f64)).collect();
     let sh = Shape {
         id: ShapeId(810),
@@ -3606,7 +3607,7 @@ fn chart_text_follows_the_theme_when_it_has_no_colour_of_its_own() {
     assert!(black_ink < 20, "the title is PowerPoint's 595959 grey, not black (black pixels added: {black_ink})");
 }
 
-/// Pie data labels sit on the slices in white; a colour given to the chart's text (chart.options
+/// Pie data labels are in the chart's text colour, as PowerPoint draws them; a colour given to the chart's text (chart.options
 /// textColor, Font Color on the chart) colours them too, as it does the title and legend.
 #[test]
 fn pie_data_labels_take_the_chart_text_colour_when_it_has_one() {
@@ -3623,11 +3624,11 @@ fn pie_data_labels_take_the_chart_text_colour_when_it_has_one() {
         (0..400u32).flat_map(|x| (0..400u32).map(move |y| (x, y))).filter(|(x, y)| f(img.pixel(*x, *y))).count()
     };
     let red = |p: [u8; 4]| p[0] > 200 && p[1] < 60 && p[2] < 60;
-    let white = |p: [u8; 4]| p[0] > 245 && p[1] > 245 && p[2] > 245;
+    let grey = |p: [u8; 4]| p[..3].iter().all(|v| (0x50..=0x62).contains(v));
     let (plain, coloured) = (draw(None), draw(Some(ColorRef::rgb(deckcraft_color::Rgba::rgb(255, 0, 0)))));
     assert_eq!(count(&plain, &red), 0, "no red without a text colour");
     assert!(count(&coloured, &red) > 30, "the labels take the chart's red: {} red pixels", count(&coloured, &red));
-    assert!(count(&plain, &white) > count(&coloured, &white), "the labels were white before");
+    assert!(count(&plain, &grey) > count(&coloured, &grey) + 30, "without one they are as grey as the rest of the text");
 }
 
 /// #2066: a line series that asks for value labels (`c:dLbls/c:showVal`, chart-wide or its own)
@@ -3668,7 +3669,7 @@ fn line_chart_value_labels_are_drawn_above_their_points() {
         }
         runs
     };
-    for kind in [ChartType::Line, ChartType::LineMarkers] {
+    for kind in [ChartType::Line, ChartType::LineMarkers, ChartType::Scatter, ChartType::Bubble] {
         let points = Chart::sample(kind).categories.len();
         let (off, on) = (draw(kind, false, false), draw(kind, true, false));
         assert!(red(&on) > red(&off), "{kind:?}: labels add red ink");
@@ -3676,11 +3677,9 @@ fn line_chart_value_labels_are_drawn_above_their_points() {
         let own = draw(kind, true, true);
         assert!(label_runs(&off, &own) >= points, "{kind:?}: a series' own showVal labels each of its points");
     }
-    // Area series keep none, and scatter and bubble series (drawn by the same code) are unchanged.
-    for kind in [ChartType::Area, ChartType::Scatter, ChartType::Bubble] {
-        let (off, on) = (red(&draw(kind, false, false)), red(&draw(kind, true, false)));
-        assert_eq!(on, off, "{kind:?}: no point labels");
-    }
+    // Area series keep none.
+    let (off, on) = (red(&draw(ChartType::Area, false, false)), red(&draw(ChartType::Area, true, false)));
+    assert_eq!(on, off, "no point labels");
 }
 
 /// The magenta pixels the labels add to a line chart of two series, only the second labelled,

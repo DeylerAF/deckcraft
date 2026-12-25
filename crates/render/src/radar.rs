@@ -23,7 +23,7 @@ pub fn draw(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rec
         // Fewer than three spokes make no polygon; PowerPoint draws a line, we draw nothing.
         return;
     }
-    let grid_col = Rgba::rgb(0xD9, 0xD9, 0xD9);
+    let grid_col = crate::chart::grey(rctx, 15_000);
     // Room for the category labels around the outside.
     let r = (area.width().min(area.height()) / 2.0 - base * 1.9).max(base);
     let cen = area.center();
@@ -109,15 +109,14 @@ pub fn draw(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rec
         p.close_path();
         ctx.set_transform(m);
         if filled {
-            ctx.set_paint(color(series_fill(rctx, c, si, Some(s)), 0.75));
+            ctx.set_paint(color(series_fill(rctx, c, si, Some(s)), 1.0));
             ctx.fill_path(&p);
         } else {
             let col = series_line(rctx, c, si, s);
-            let lw = s.line.as_ref().and_then(|l| l.width).filter(|w| w.is_finite() && *w > 0.0).unwrap_or(2.25).clamp(0.25, 20.0);
             ctx.set_paint(color(col, 1.0));
-            ctx.set_stroke(kurbo::Stroke::new(lw).with_join(kurbo::Join::Round));
+            ctx.set_stroke(kurbo::Stroke::new(crate::chart::line_width(s)).with_join(kurbo::Join::Round));
             ctx.stroke_path(&p);
-            if s.marker.is_some() {
+            if crate::chart::marked(c.kind, s) {
                 for q in &pts {
                     ctx.fill_path(&kurbo::Circle::new(*q, 3.5).to_path(0.1));
                 }
@@ -151,7 +150,7 @@ pub fn stock_marks(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, x:
     }
     let hi = vals.iter().copied().fold(f64::MIN, f64::max);
     let lo = vals.iter().copied().fold(f64::MAX, f64::min);
-    let ink = Rgba::rgb(0x40, 0x40, 0x40);
+    let ink = crate::chart::grey(rctx, 75_000);
     ctx.set_transform(m);
     ctx.set_paint(color(ink, 1.0));
     ctx.set_stroke(kurbo::Stroke::new(1.0));

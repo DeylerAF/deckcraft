@@ -103,6 +103,14 @@ impl ChartType {
             ChartType::Combo => "Combo",
         }
     }
+    /// The line of a new series of this type, where that is none at all: the points of a scatter chart stand on their own until a line is asked for.
+    pub fn points_only(self) -> Option<Line> {
+        (self == ChartType::Scatter).then(Line::none)
+    }
+    /// Whether a series of this type is a line, with or without marks, rather than a shape with a fill.
+    pub fn is_line_like(self) -> bool {
+        matches!(self, ChartType::Line | ChartType::LineMarkers | ChartType::StackedLine | ChartType::Scatter | ChartType::Radar)
+    }
     pub fn is_bar_like(self) -> bool {
         matches!(
             self,
@@ -574,6 +582,7 @@ impl Chart {
         }
         let cats = ["Q1", "Q2", "Q3", "Q4"];
         let data = [[4.2, 2.6, 2.1], [2.8, 4.1, 2.4], [3.6, 1.9, 3.3], [4.7, 3.0, 5.1]];
+        let sizes = [3.0, 1.0, 2.0, 1.5];
         let mut c = Chart { kind, categories: cats.iter().map(ToString::to_string).collect(), ..Default::default() };
         let n_series =
             if matches!(kind, ChartType::Pie | ChartType::Doughnut | ChartType::Funnel | ChartType::Waterfall | ChartType::Treemap) { 1 } else { 3 };
@@ -581,7 +590,9 @@ impl Chart {
             c.series.push(Series {
                 name: format!("Series {}", s + 1),
                 values: data.iter().map(|row| row.get(s).copied()).collect(),
-                x_values: if kind == ChartType::Scatter { (1..=4).map(|x| Some(x as f64)).collect() } else { vec![] },
+                x_values: if matches!(kind, ChartType::Scatter | ChartType::Bubble) { (1..=4).map(|x| Some(x as f64)).collect() } else { vec![] },
+                sizes: if kind == ChartType::Bubble { sizes.iter().cycle().skip(s * 5).take(4).map(|v| Some(*v)).collect() } else { vec![] },
+                line: kind.points_only(),
                 ..Default::default()
             });
         }
@@ -601,6 +612,17 @@ impl Chart {
             (ChartType::Combo, Some(k)) if k != ChartType::Combo => k,
             (ChartType::Combo, _) => ChartType::Column,
             (k, _) => k,
+        }
+    }
+
+    /// Puts the points of a scatter or bubble chart at its categories, where these are numbers.
+    pub fn stand_at_categories(&mut self) {
+        if !matches!(self.kind, ChartType::Scatter | ChartType::Bubble) || self.categories.is_empty() {
+            return;
+        }
+        let at: Option<Vec<_>> = self.categories.iter().map(|c| c.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(Some)).collect();
+        if let Some(at) = at {
+            self.series.iter_mut().for_each(|s| s.x_values.clone_from(&at));
         }
     }
 

@@ -24,8 +24,28 @@ fn chart_pptx() -> Vec<u8> {
     deckcraft_pptx::export(&p).expect("export")
 }
 
+/// `bytes` without the workbook that DeckCraft gives a new chart.
+fn without_workbook(bytes: &[u8]) -> Vec<u8> {
+    let own = parts(bytes).into_iter().filter(|(name, _)| !name.starts_with("ppt/embeddings/") && !name.starts_with("ppt/charts/_rels/"));
+    let plain = own.map(|(name, data)| match String::from_utf8(data) {
+        Ok(xml) if name.starts_with("ppt/charts/chart") => {
+            let cut = xml.find("<c:externalData").and_then(|from| Some((from, xml.find("</c:externalData>")? + "</c:externalData>".len())));
+            (name, cut.map_or(xml.clone(), |(from, to)| format!("{}{}", &xml[..from], &xml[to..])).into_bytes())
+        }
+        Ok(xml) => (name, xml.into_bytes()),
+        Err(other) => (name, other.into_bytes()),
+    });
+    saved_zip(&plain.collect::<Vec<_>>())
+}
+
+/// The numbers of the first sheet of a workbook, as its XML has them.
+fn sheet_of(workbook: &[u8]) -> String {
+    text_of(&parts(workbook), "xl/worksheets/sheet1.xml")
+}
+
 /// Add an embedded workbook and point the chart part at it, the way PowerPoint writes a chart.
 fn with_workbook(bytes: &[u8]) -> Vec<u8> {
+    let bytes = &without_workbook(bytes);
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).expect("zip");
     let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let opts = zip::write::SimpleFileOptions::default();
@@ -134,13 +154,12 @@ fn an_edited_chart_does_not_write_a_stale_workbook() {
     let value = chart.series.get_mut(0).and_then(|s| s.values.get_mut(0)).expect("value");
     *value = Some(99.0);
     let saved = parts(&deckcraft_pptx::export(&p).expect("export"));
-    assert!(saved.iter().all(|(n, _)| !n.starts_with("ppt/embeddings/")), "a stale workbook was written after the chart changed");
-    let xml = saved
-        .iter()
-        .find(|(n, _)| n.starts_with("ppt/charts/chart") && n.ends_with(".xml"))
-        .map(|(_, d)| String::from_utf8_lossy(d).into_owned())
-        .expect("chart xml");
-    assert!(!xml.contains("externalData"), "{xml}");
+    assert!(saved.iter().all(|(_, d)| d.as_slice() != WORKBOOK), "a stale workbook was written after the chart changed");
+    // The chart links to a new one, with the new number.
+    let books: Vec<_> = saved.iter().filter(|(n, _)| n.starts_with("ppt/embeddings/")).collect();
+    assert_eq!(books.len(), 1);
+    assert!(sheet_of(&books[0].1).contains("<v>99</v>"));
+    assert!(text_of(&saved, "ppt/charts/chart1.xml").contains("externalData"));
 }
 
 const CHART_STYLE: &[u8] = br#"<cs:chartStyle xmlns:cs="http://schemas.microsoft.com/office/drawing/2012/chartStyle" id="102"/>"#;
@@ -232,8 +251,7 @@ fn editing_a_chart_with_deleted_series_labels_still_writes_the_changes() {
         let chart = chart_of(&saved);
         assert_eq!(chart.series, expected, "the edit was lost (value={value:?}, labels={labels:?})");
         let saved = parts(&saved);
-        assert!(!text_of(&saved, "ppt/charts/chart1.xml").contains("externalData"), "the edited chart must not link to a stale workbook");
-        assert!(saved.iter().all(|(name, _)| !name.starts_with("ppt/embeddings/")), "the stale workbook was retained after an edit");
+        assert!(saved.iter().all(|(_, data)| data.as_slice() != WORKBOOK), "the stale workbook was retained after an edit");
     }
 }
 
@@ -299,7 +317,7 @@ fn kept_chart_parts_never_collide_with_written_parts() {
     pic.kind = ShapeKind::Picture { fill: deckcraft_model::style::PictureFill { media: img, ..Default::default() } };
     slide.shapes.push(pic);
     p.slides.push(Arc::new(slide));
-    let base = deckcraft_pptx::export(&p).expect("export");
+    let base = without_workbook(&deckcraft_pptx::export(&p).expect("export"));
     assert!(parts(&base).iter().any(|(n, d)| n == "ppt/media/image1.png" && *d == picture));
 
     // The chart's own relationships reach the slide picture's part and a drawing whose

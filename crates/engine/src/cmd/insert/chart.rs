@@ -1,5 +1,5 @@
 use super::{
-    Chart, ChartType, Result, RunKind, Session, Shape, ShapeKind, Value, Xfrm, add_shape, bad, bool_param, color_value, edit_shapes, json,
+    Chart, ChartType, Fill, Result, RunKind, Session, Shape, ShapeKind, Value, Xfrm, add_shape, bad, bool_param, color_value, edit_shapes, json,
     rect_param, str_param,
 };
 
@@ -47,9 +47,11 @@ pub(super) fn chart(s: &mut Session, p: &Value) -> Result<Value> {
             .map(|sv| deckcraft_model::chart::Series {
                 name: sv.get("name").and_then(Value::as_str).unwrap_or("Series").to_string(),
                 values: sv.get("values").and_then(Value::as_array).map(|a| a.iter().map(Value::as_f64).collect()).unwrap_or_default(),
+                line: kind.points_only(),
                 ..Default::default()
             })
             .collect();
+        c.stand_at_categories();
     }
     if let Some(t) = p.get("title") {
         c.title = t.as_str().map(String::from);
@@ -72,19 +74,60 @@ fn with_chart(s: &mut Session, p: &Value, cmd: &str, f: impl Fn(&mut Chart) -> R
     })
 }
 
+/// Keeps the colour of series `s` when it goes from a chart of type `from` to one of type `to`: the line of the one is the fill of the other, and the
+/// line around a slice is no line through points.
+fn take_look_along(s: &mut deckcraft_model::chart::Series, from: ChartType, to: ChartType) {
+    let kind = |chart: ChartType| if chart == ChartType::Combo { s.kind.unwrap_or(ChartType::Column) } else { chart };
+    let (from, to) = (kind(from), if to == ChartType::Combo { from } else { to });
+    if from.is_line_like() != to.is_line_like() {
+        let line = s.line.take();
+        s.marker = None;
+        if from.is_line_like() && s.fill.is_none() {
+            s.fill = line.and_then(|l| l.fill).filter(|f| matches!(f, Fill::Solid { .. }));
+        }
+        s.line = to.points_only();
+    } else if from != to && (from == ChartType::Scatter || to == ChartType::Scatter) {
+        // Points stand on their own in a scatter chart only.
+        s.line = s.line.take().filter(|l| l.fill != Some(Fill::None)).or_else(|| to.points_only());
+    }
+}
+
 pub(super) fn chart_type_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let k = chart_type(str_param(p, "type").unwrap_or("column"));
     with_chart(s, p, "chart.type", |c| {
+        c.series.iter_mut().for_each(|s| take_look_along(s, c.kind, k));
+        let newer = matches!(k, ChartType::Waterfall | ChartType::Histogram | ChartType::Pareto | ChartType::BoxWhisker);
+        // A file says nothing of lines behind slices.
+        if newer || matches!(c.kind, ChartType::Pie | ChartType::Doughnut) {
+            c.gridlines = true;
+        }
         c.kind = k;
+        if c.series.iter().all(|s| s.x_values.is_empty()) {
+            c.stand_at_categories();
+        }
         c.vary_colors =
             matches!(k, ChartType::Pie | ChartType::Doughnut | ChartType::Funnel | ChartType::Treemap | ChartType::Sunburst | ChartType::Waterfall)
                 || c.series.len() == 1 && c.vary_colors;
-        if matches!(k, ChartType::Waterfall | ChartType::Histogram | ChartType::Pareto | ChartType::BoxWhisker) {
-            c.gridlines = true;
-        }
         c.raw = None;
         Ok(())
     })
+}
+
+/// A new series of a chart of type `kind`, after those of `old`.
+fn another(old: &[deckcraft_model::chart::Series], kind: ChartType) -> deckcraft_model::chart::Series {
+    let Some(last) = old.last() else { return deckcraft_model::chart::Series { line: kind.points_only(), ..Default::default() } };
+    let line = last.line.as_ref().map(|l| deckcraft_model::style::Line { fill: l.fill.clone().filter(|f| *f == Fill::None), ..l.clone() });
+    deckcraft_model::chart::Series {
+        line,
+        x_values: last.x_values.clone(),
+        marker: last.marker.clone(),
+        smooth: last.smooth,
+        kind: last.kind,
+        secondary_axis: last.secondary_axis,
+        data_labels: last.data_labels,
+        number_format: last.number_format.clone(),
+        ..Default::default()
+    }
 }
 
 pub(super) fn chart_data(s: &mut Session, p: &Value) -> Result<Value> {
@@ -123,12 +166,16 @@ pub(super) fn chart_data(s: &mut Session, p: &Value) -> Result<Value> {
                 .iter()
                 .enumerate()
                 .map(|(i, n)| {
-                    let mut x = old.get(i).cloned().unwrap_or_default();
+                    // One more is like the last one there was, but for its colours.
+                    let mut x = old.get(i).cloned().unwrap_or_else(|| another(&old, c.kind));
                     x.name = n.name.clone();
                     x.values = n.values.clone();
                     x
                 })
                 .collect();
+        }
+        if cats.is_some() {
+            c.stand_at_categories();
         }
         c.raw = None;
         Ok(())

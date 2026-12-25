@@ -1281,7 +1281,8 @@ fn chart_kept_from(k: cd_chart::ChartKept) -> dm_chart::ChartKept {
     }
 }
 
-fn chart_to(c: &dm_chart::Chart) -> cd_chart::Chart {
+/// `size` is that of the frame the chart stands in, in points, when it has one of its own.
+fn chart_to(c: &dm_chart::Chart, size: Option<(f64, f64)>) -> cd_chart::Chart {
     // PLAN: plan error: the sheet assigns these Chart fields here, but their P3(unowned) marker forbids replacing their initializer.
     let mut out = cd_chart::Chart {
         // P3(unowned): earlier framework Chart fields (no contract id)
@@ -1339,6 +1340,13 @@ fn chart_to(c: &dm_chart::Chart) -> cd_chart::Chart {
         verbatim: c.verbatim,
         kept: chart_kept_to(&c.kept),
     };
+    // The shared reader does not tell a series without marks from one that leaves them to the program: the two are put apart after comparing.
+    let unmarked: Vec<usize> = c.series.iter().enumerate().filter(|(_, s)| s.marker.as_deref() == Some(NO_MARK)).map(|(i, _)| i).collect();
+    for i in &unmarked {
+        if let Some(s) = out.series.get_mut(*i) {
+            s.marker = None;
+        }
+    }
     if !c.verbatim
         && let Some(raw) = &c.raw
         && let Some(mut parsed) = cd_chart::read::read_chart_xml(raw.as_bytes()).or_else(|| cd_chart::chartex::read_chartex_xml(raw.as_bytes()))
@@ -1365,19 +1373,40 @@ fn chart_to(c: &dm_chart::Chart) -> cd_chart::Chart {
             }
         }
     }
+    crate::chart_look::finish(&mut out, &unmarked, size);
     out
+}
+
+/// The marker of a series that has none in a kind of chart that has them.
+const NO_MARK: &str = "none";
+
+/// The series of a chart part, in the order the shared reader lists them.
+fn chart_series(root: &craft_xml::El) -> impl Iterator<Item = &craft_xml::El> {
+    let area = root.path(&[craft_xml::Local("chart"), craft_xml::Local("plotArea")]);
+    area.into_iter().flat_map(|area| area.elements()).flat_map(|group| group.children(craft_xml::Local("ser")))
+}
+
+/// Notes the series whose points have no marks, in the kinds of chart that show them otherwise.
+fn note_unmarked(raw: &str, chart: &mut dm_chart::Chart) {
+    let kinds: Vec<_> = chart.series.iter().map(|s| chart.series_kind(s)).collect();
+    if !kinds.iter().any(|k| matches!(k, dm_chart::ChartType::LineMarkers | dm_chart::ChartType::Scatter)) {
+        return;
+    }
+    let Ok(root) = craft_drawingml::xmlx::parse(raw.as_bytes()) else { return };
+    for ((s, kind), el) in chart.series.iter_mut().zip(kinds).zip(chart_series(&root)) {
+        let symbol = el.path(&[craft_xml::Local("marker"), craft_xml::Local("symbol")]).and_then(|v| v.attr_local("val"));
+        if symbol == Some(NO_MARK) && matches!(kind, dm_chart::ChartType::LineMarkers | dm_chart::ChartType::Scatter) {
+            s.marker = Some(NO_MARK.into());
+        }
+    }
 }
 
 fn apply_series_dlbls_delete<'a>(raw: &str, series: impl Iterator<Item = &'a mut Option<bool>>) -> bool {
     let Ok(root) = craft_drawingml::xmlx::parse(raw.as_bytes()) else {
         return false;
     };
-    let Some(pa) = root.path(&[craft_xml::Local("chart"), craft_xml::Local("plotArea")]) else {
-        return false;
-    };
     let mut changed = false;
-    let sers = pa.elements().flat_map(|g| g.children(craft_xml::Local("ser")));
-    for (ser_el, dst) in sers.zip(series) {
+    for (ser_el, dst) in chart_series(&root).zip(series) {
         let deleted = ser_el
             .path(&[craft_xml::Local("dLbls"), craft_xml::Local("delete")])
             .map(|v| v.attr_local("val").and_then(craft_xml::value::to_bool).unwrap_or(true));
@@ -1440,8 +1469,10 @@ fn chart_from(c: cd_chart::Chart) -> dm_chart::Chart {
         verbatim: c.verbatim,
         kept: chart_kept_from(c.kept),
     };
-    if let Some(raw) = &out.raw {
-        apply_series_dlbls_delete(raw, out.series.iter_mut().map(|s| &mut s.data_labels));
+    if let Some(raw) = out.raw.take() {
+        apply_series_dlbls_delete(&raw, out.series.iter_mut().map(|s| &mut s.data_labels));
+        note_unmarked(&raw, &mut out);
+        out.raw = Some(raw);
     }
     out
 }
@@ -1806,7 +1837,7 @@ fn media_clip_from(m: craft_pptx::MediaClip) -> deckcraft_model::MediaClip {
     }
 }
 
-fn shape_kind_to(k: &deckcraft_model::ShapeKind) -> craft_pptx::ShapeKind {
+fn shape_kind_to(k: &deckcraft_model::ShapeKind, size: Option<(f64, f64)>) -> craft_pptx::ShapeKind {
     match k {
         deckcraft_model::ShapeKind::Shape => craft_pptx::ShapeKind::Shape,
         deckcraft_model::ShapeKind::Picture { fill } => craft_pptx::ShapeKind::Picture { fill: picture_fill_to(fill) },
@@ -1818,7 +1849,7 @@ fn shape_kind_to(k: &deckcraft_model::ShapeKind) -> craft_pptx::ShapeKind {
             end: end.map(|(id, idx)| (shape_id_to(id), idx)),
         },
         deckcraft_model::ShapeKind::Table(t) => craft_pptx::ShapeKind::Table(table_to(t)),
-        deckcraft_model::ShapeKind::Chart(c) => craft_pptx::ShapeKind::Chart(Box::new(chart_to(c))),
+        deckcraft_model::ShapeKind::Chart(c) => craft_pptx::ShapeKind::Chart(Box::new(chart_to(c, size))),
         deckcraft_model::ShapeKind::Media(m) => craft_pptx::ShapeKind::Media(media_clip_to(m)),
         deckcraft_model::ShapeKind::Ink { strokes } => craft_pptx::ShapeKind::Ink {
             strokes: strokes
@@ -1875,7 +1906,7 @@ fn shape_to(s: &deckcraft_model::Shape) -> craft_pptx::Shape {
         id: shape_id_to(s.id),
         name: s.name.clone(),
         xfrm: s.xfrm,
-        kind: shape_kind_to(&s.kind),
+        kind: shape_kind_to(&s.kind, s.xfrm.map(|frame| (frame.w, frame.h))),
         geom: geom_to(&s.geom),
         ph: s.ph.as_ref().map(|p| craft_pptx::Placeholder {
             kind: ph_type_to(p.kind),
