@@ -1909,6 +1909,39 @@ fn save_as_txt_uses_crlf() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file says when its presentation was made, and when and by whom it was last saved, and the one that is open has no
+/// changes to save for that.
+#[test]
+fn a_saved_file_says_when_and_by_whom() {
+    let dir = std::env::temp_dir().join(format!("deckcraft-stamps-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("deck.pptx").to_string_lossy().into_owned();
+    let props = || {
+        let mut read = Session::new();
+        read.execute("file.open", &json!({"path": path})).unwrap();
+        read.doc().unwrap().doc.props.clone()
+    };
+    let mut first = Session::new();
+    first.prefs.author = "Ann".into();
+    first.execute("file.new", &json!({})).unwrap();
+    first.execute("file.saveAs", &json!({"path": path})).unwrap();
+    let made = props();
+    assert!(!made.created.is_empty() && made.created <= made.modified, "{made:?}");
+    assert_eq!((made.author.as_str(), made.last_modified_by.as_str(), made.revision), ("Ann", "Ann", 1));
+
+    // Somebody else changes it: who made it and when stay.
+    let mut second = Session::new();
+    second.prefs.author = "Sam".into();
+    second.execute("file.open", &json!({"path": path})).unwrap();
+    second.execute("slide.new", &json!({})).unwrap();
+    second.execute("file.save", &json!({})).unwrap();
+    assert!(!second.doc().unwrap().is_dirty());
+    let changed = props();
+    assert_eq!((&changed.created, changed.author.as_str(), changed.last_modified_by.as_str(), changed.revision), (&made.created, "Ann", "Sam", 2));
+    assert!(changed.modified >= made.modified);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn save_and_reopen_native() {
     let mut s = Session::new();

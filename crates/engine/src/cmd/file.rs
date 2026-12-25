@@ -110,7 +110,7 @@ fn new(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("file.new", "a template is not a blank presentation"));
     }
     let size = slide_size(p);
-    let (doc, template_name) = if let Some(name) = template {
+    let (mut doc, template_name) = if let Some(name) = template {
         let doc = crate::templates::build(name, size)?;
         let chosen = crate::templates::find(name).map(|t| t.name);
         (doc, chosen)
@@ -118,6 +118,8 @@ fn new(s: &mut Session, p: &Value) -> Result<Value> {
         let theme = theme_name.and_then(theme_named).unwrap_or_default();
         (defaults::blank_presentation(size, theme, !bool_or(p, "blank", false)), None)
     };
+    doc.props.created = super::review::now();
+    doc.props.author.clone_from(&s.prefs.author);
     let slides = doc.slides.len();
     let title = s.next_untitled();
     let i = s.add_document(DocState::new(doc, None, title));
@@ -653,6 +655,16 @@ fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
     crate::io::write_file(path, bytes).map_err(EngineError::Other)
 }
 
+/// `doc` as it goes to a file: saved once more, now, by `person`. The presentation that is open stays as it is, so a save
+/// changes nothing in it.
+pub fn stamped(doc: &Presentation, person: &str) -> Presentation {
+    let mut doc = doc.clone();
+    doc.props.modified = super::review::now();
+    doc.props.last_modified_by = person.to_string();
+    doc.props.revision = doc.props.revision.saturating_add(1);
+    doc
+}
+
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_param(p, "path").map(String::from).or_else(|| s.active().and_then(|d| d.path.clone()));
     let Some(path) = path else {
@@ -667,7 +679,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         )));
     }
     let format = outline_format(&path, format);
-    let bytes = save_bytes(&s.doc()?.doc, format)?;
+    let bytes = save_bytes(&stamped(&s.doc()?.doc, &s.prefs.author), format)?;
     write_file(&path, &bytes)?;
     mark_saved(s, Some(path.clone()))?;
     Ok(json!({"path": path, "bytes": bytes.len()}))
@@ -683,7 +695,7 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn save_bytes_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let format = str_param(p, "format").unwrap_or("deckcraft");
-    let bytes = save_bytes(&s.doc()?.doc, format)?;
+    let bytes = save_bytes(&stamped(&s.doc()?.doc, &s.prefs.author), format)?;
     Ok(json!({"data": base64_encode(&bytes), "bytes": bytes.len()}))
 }
 

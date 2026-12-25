@@ -128,7 +128,8 @@ fn iso_utc(secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", t / 3600, t / 60 % 60, t % 60)
 }
 
-fn now() -> String {
+/// This moment, as a file says it.
+pub(super) fn now() -> String {
     iso_utc(now_secs())
 }
 
