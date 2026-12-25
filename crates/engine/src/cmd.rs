@@ -584,7 +584,15 @@ pub(crate) fn edit_geometry(s: &mut Session, p: &Value, cmd: &str, f: impl Fn(&m
     if !ids.is_empty() && free.is_empty() {
         return Err(bad(cmd, "the object is locked"));
     }
-    edit_shapes_inner(s, &with_param(p, "ids", Value::from(free)), cmd, true, f)
+    let size = |sh: &deckcraft_model::Shape| sh.xfrm.map(|x| (x.w, x.h));
+    edit_shapes_inner(s, &with_param(p, "ids", Value::from(free)), cmd, true, |sh| {
+        let before = size(sh);
+        f(sh)?;
+        if size(sh) != before {
+            smartart::refit(sh);
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn current_shapes<'a>(doc: &'a deckcraft_model::Presentation, sel: &crate::Selection) -> Option<&'a Vec<deckcraft_model::Shape>> {

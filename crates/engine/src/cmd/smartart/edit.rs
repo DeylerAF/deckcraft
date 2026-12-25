@@ -1,5 +1,5 @@
 use super::nodes::{add, demote_node, nodes_from_lines, normalize, promote_node, remove, sync_text};
-use super::paint::layout;
+use super::paint::{fit_words, layout};
 use super::{
     AutoFit, COLORS, Diagram, DiagramNode, EngineError, Geom, MAX_LEVEL, NO_ID_SPACE, Paragraph, Presentation, Result, STYLES, Session, Shape,
     ShapeId, ShapeKind, TextBody, Value, Xfrm, bad, bool_or, current_shapes, is_kind, json, shape_of, str_param, targets, xfrm_of,
@@ -48,6 +48,35 @@ fn regenerate(cmd: &str, doc: &mut Presentation, d: &Diagram, area: Xfrm) -> Res
         sh.id = ShapeId(doc.alloc_id().ok_or_else(|| bad(cmd, NO_ID_SPACE))?);
     }
     Ok(v)
+}
+
+/// Fits the shapes of the diagram `g` in the size it was given: they are laid out again, as PowerPoint does. Those that have a
+/// look or a place of their own, or come from a file, keep them: they get the size they are seen with, and in a narrower
+/// diagram letters small enough for no word to break.
+pub(crate) fn refit(g: &mut Shape) {
+    let Some(frame) = g.xfrm else { return };
+    let (Some(diagram), ShapeKind::Group { children, child }) = (&g.diagram, &mut g.kind) else { return };
+    let area = Xfrm::new(frame.x, frame.y, frame.w, frame.h);
+    if area.w < 1.0 || area.h < 1.0 {
+        return;
+    }
+    let mut d = diagram.clone();
+    sync_text(&mut d, children);
+    let same = |made: &[Shape]| made.len() == children.len() && made.iter().zip(children.iter()).all(|(m, c)| Shape { id: c.id, ..m.clone() } == *c);
+    let new = if !d.imported && same(&layout(&d, *child)) { layout(&d, area) } else { vec![] };
+    if new.len() == children.len() {
+        for (c, n) in children.iter_mut().zip(new) {
+            *c = Shape { id: c.id, ..n };
+        }
+    } else {
+        for c in children {
+            c.xfrm = c.xfrm.map(|x| crate::cmd::arrange::child_to_parent(&area, child, &x));
+            if area.w < child.w {
+                fit_words(c);
+            }
+        }
+    }
+    *child = area;
 }
 
 /// Read the diagram (with typed text synced), let `f` change it, and regenerate the group.

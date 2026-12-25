@@ -215,7 +215,7 @@ pub(super) const MIN_SCALE: f64 = 0.25;
 /// Shrink the shape's text (all paragraphs together, as PowerPoint's per-shape font size does) so
 /// no word is wider than its line and would break mid-word. Overflow in height is left to the
 /// body's shrink-on-overflow autofit.
-fn fit_words(sh: &mut Shape) {
+pub(super) fn fit_words(sh: &mut Shape) {
     let Some(w) = sh.xfrm.map(|x| x.w) else { return };
     // Round shapes keep their text in the inscribed rectangle (about 71% of the width).
     let text_w = match sh.geom.preset_name() {

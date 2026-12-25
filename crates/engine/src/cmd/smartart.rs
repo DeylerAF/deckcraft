@@ -25,6 +25,7 @@ mod layout;
 mod nodes;
 mod paint;
 
+pub(crate) use edit::refit;
 use edit::{
     add_node, change_colors, change_layout, change_style, demote, from_text, nodes, promote, remove_node, set_nodes, set_picture, to_shapes, to_text,
 };
@@ -462,6 +463,55 @@ mod tests {
             .collect();
         // (a shape's text without an anchor is in the middle)
         assert_eq!(anchors, [(3, Some(deckcraft_model::text::Anchor::Top)), (1, None)]);
+    }
+
+    /// The diagram of the slide, and what it is drawn as.
+    fn on_slide(s: &Session) -> Shape {
+        s.doc().unwrap().doc.slides[0].shapes.iter().find(|x| x.diagram.is_some()).unwrap().clone()
+    }
+
+    #[test]
+    fn a_diagram_of_another_size_is_laid_out_again() -> Result<()> {
+        let mut s = Session::with_new();
+        s.execute("insert.smartArt", &json!({"kind": "cycle", "items": ["Uno", "Quarterly", "Tres"]}))?;
+        let before = on_slide(&s);
+        s.execute("shape.setBounds", &json!({"id": before.id.0, "x": 40, "y": 60, "w": 150, "h": 260}))?;
+        let after = on_slide(&s);
+        let ids = |g: &Shape| g.children().iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(ids(&after), ids(&before));
+        // The same as one made that size: round, and with letters of which no word breaks.
+        let made = layout(after.diagram.as_ref().unwrap(), Xfrm::new(40.0, 60.0, 150.0, 260.0));
+        assert_eq!(after.children().iter().map(|c| Shape { id: ShapeId(0), ..c.clone() }).collect::<Vec<_>>(), made);
+        assert!(
+            after.children().iter().filter(|c| c.geom.preset_name() == Some("ellipse")).all(|c| c.xfrm.is_some_and(|x| (x.w - x.h).abs() < 1e-6))
+        );
+        // Moving it changes nothing in it.
+        s.execute("shape.move", &json!({"id": after.id.0, "dx": 10, "dy": 5}))?;
+        assert_eq!(on_slide(&s).children(), after.children());
+        Ok(())
+    }
+
+    #[test]
+    fn a_diagram_with_a_look_of_its_own_keeps_it_in_another_size() -> Result<()> {
+        let mut s = Session::with_new();
+        s.execute("insert.smartArt", &json!({"kind": "blockList", "items": ["Quarterly", "Two"]}))?;
+        let before = on_slide(&s);
+        let first = before.children()[0].id;
+        s.execute("shape.fill", &json!({"id": first.0, "color": "#123456"}))?;
+        let fill = on_slide(&s).children()[0].fill.clone();
+        assert_ne!(fill, before.children()[0].fill);
+        let old = before.xfrm.unwrap();
+        s.execute("shape.setBounds", &json!({"id": before.id.0, "w": old.w / 8.0}))?;
+        let after = on_slide(&s);
+        let (was, is) = (&before.children()[0], &after.children()[0]);
+        assert_eq!(is.fill, fill);
+        assert!((is.xfrm.unwrap().w * 8.0 - was.xfrm.unwrap().w).abs() < 1e-6);
+        let letters = |c: &Shape| c.text.as_ref().unwrap().paragraphs[0].runs[0].props.size.unwrap();
+        assert!(letters(is) < letters(was), "its word fits in it");
+        // A wider one leaves its letters as they are.
+        s.execute("shape.setBounds", &json!({"id": before.id.0, "w": old.w}))?;
+        assert_eq!(letters(&on_slide(&s).children()[0]), letters(is));
+        Ok(())
     }
 
     #[test]
