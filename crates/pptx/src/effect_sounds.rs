@@ -76,6 +76,11 @@ pub(crate) struct Parts<'a> {
     written: HashMap<u32, String>,
     /// The parts added to the package, with their content types and bytes.
     added: Vec<(String, String, Vec<u8>)>,
+    /// The names of the parts added, so a new name is checked in constant time.
+    taken: HashSet<String>,
+    /// For each extension, the lowest number a new part may still take: every lower one is in the package or added.
+    /// Without it each new picture of a notes page searched the numbers again from 1.
+    next_number: HashMap<String, u32>,
     /// Whether the package declares its parts in a content types part, which the new parts need.
     usable: bool,
 }
@@ -104,7 +109,15 @@ impl<'a> Parts<'a> {
             media.entry(item.id.0).or_insert(item);
         }
         let usable = pkg.get(CONTENT_TYPES).is_some_and(|xml| std::str::from_utf8(xml).is_ok_and(|xml| xml.contains("</Types>")));
-        Parts { media, types: pkg.content_types(), written: HashMap::new(), added: vec![], usable }
+        Parts {
+            media,
+            types: pkg.content_types(),
+            written: HashMap::new(),
+            added: vec![],
+            taken: HashSet::new(),
+            next_number: HashMap::new(),
+            usable,
+        }
     }
 
     /// Works out the sounds of a slide: their relationships and parts, and the relationships part they change.
@@ -183,7 +196,11 @@ impl<'a> Parts<'a> {
             patches.insert(part, xml.replacen("</Relationships>", &format!("{added}</Relationships>"), 1).into_bytes());
         }
         let given: Vec<(u32, String)> = given.into_iter().filter(|(id, _)| played.contains(&MediaId(*id))).collect();
-        self.added.extend(parts.into_iter().filter(|(part, _, _)| given.iter().any(|(_, name)| name == part)));
+        let kept = parts.into_iter().filter(|(part, _, _)| given.iter().any(|(_, name)| name == part));
+        for (part, content, data) in kept {
+            self.taken.insert(part.clone());
+            self.added.push((part, content, data));
+        }
         self.written.extend(given);
     }
 
@@ -227,8 +244,18 @@ impl<'a> Parts<'a> {
         let ext =
             name_extension(name).or_else(|| crate::notes_page::picture_extension_of(content).map(str::to_string)).unwrap_or_else(|| "bin".into());
         let content = if content.contains('/') { content.to_string() } else { crate::notes_page::picture_type(&format!("x.{ext}")).to_string() };
-        let taken = |n: &str| self.added.iter().any(|(added, _, _)| added == n);
-        let part = (1..=u32::MAX).map(|k| format!("ppt/media/media{k}.{ext}")).find(|n| pkg.get(n).is_none() && !taken(n))?;
+        // The first free number of this extension: the numbers below the cursor are all in the package or added already,
+        // so each name is looked at once in the whole save.
+        let mut number = self.next_number.get(&ext).copied().unwrap_or(1);
+        let part = loop {
+            let name = format!("ppt/media/media{number}.{ext}");
+            if pkg.get(&name).is_none() && !self.taken.contains(&name) {
+                break name;
+            }
+            number = number.checked_add(1)?;
+        };
+        self.next_number.insert(ext, number.saturating_add(1));
+        self.taken.insert(part.clone());
         self.added.push((part.clone(), content, data.to_vec()));
         Some(part)
     }

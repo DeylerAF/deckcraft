@@ -452,3 +452,26 @@ fn an_empty_picture_is_not_taken_for_a_link_with_no_bytes() {
     assert!(image_links.is_empty(), "an empty picture became a link to the web: {image_links:?}");
     assert!(rels.contains(r#"Target="https://example.org/x" TargetMode="External""#), "the hyperlink stays: {rels}");
 }
+
+#[test]
+fn many_pictures_of_a_notes_page_keep_their_own_bytes_in_order() {
+    let n = 300usize;
+    let mut shapes = String::new();
+    let mut rels = vec![];
+    let mut media: Vec<(String, Vec<u8>)> = vec![];
+    for k in 0..n {
+        let rid = format!("rId{}", k + 10);
+        shapes.push_str(&picture(100 + k as u32, &rid));
+        rels.push((rid, "image".to_string(), format!("../media/image{k}.png"), false));
+        media.push((format!("ppt/media/image{k}.png"), format!("PNG picture {k:08}").into_bytes()));
+    }
+    let rel_refs: Vec<(&str, &str, &str, bool)> = rels.iter().map(|(a, b, c, d)| (a.as_str(), b.as_str(), c.as_str(), *d)).collect();
+    let media_refs: Vec<(&str, &[u8])> = media.iter().map(|(a, b)| (a.as_str(), b.as_slice())).collect();
+    let src = notes_deck(&page_xml(&shapes), &notes_rels(&rel_refs), &media_refs);
+    let p = deckcraft_pptx::import(&src).expect("import");
+    let saved = deckcraft_pptx::export(&p).expect("export");
+    let expected: Vec<Vec<u8>> = media.iter().map(|(_, data)| data.clone()).collect();
+    assert_eq!(picture_bytes(&saved), expected, "every picture, in the page's order, with its own bytes");
+    let parts = entries(&saved).iter().filter(|(name, _)| name.starts_with("ppt/media/")).count();
+    assert_eq!(parts, n, "one part for each picture");
+}
