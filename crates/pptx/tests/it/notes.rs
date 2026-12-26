@@ -386,6 +386,48 @@ fn a_link_on_the_notes_page_stays_external_with_its_address() {
     assert!(linked.data.is_empty());
 }
 
+/// The address that the first link after `text` in a notes page leads to.
+fn link_after(saved: &[u8], text: &str) -> Option<String> {
+    let page = String::from_utf8(entry(saved, NOTES)).expect("utf8");
+    let rels = String::from_utf8(entry(saved, "ppt/notesSlides/_rels/notesSlide1.xml.rels")).expect("utf8");
+    let after = page.split_once(text).unwrap_or_else(|| panic!("no {text}: {page}")).1;
+    let rid = after.split(r#"<a:hlinkClick r:id=""#).nth(1)?.split('"').next()?;
+    Some(rel_target(&rels, rid).unwrap_or_else(|| panic!("the page names {rid}, which the part does not relate: {rels}")))
+}
+
+/// The words of the notes are written anew, with ids of their own for their links, which the ids that the kept shapes
+/// had in the file may be equal to.
+#[test]
+fn a_link_in_the_notes_text_stays_beside_the_pictures_and_links_of_the_page() {
+    let linked = |shapes: &str, rid: &str| {
+        let page = page_xml(shapes);
+        let plain = r#"<a:rPr lang="en-US"/><a:t>Speaker words"#;
+        assert!(page.contains(plain));
+        page.replace(plain, &format!(r#"<a:rPr lang="en-US"><a:hlinkClick r:id="{rid}"/></a:rPr><a:t>Speaker words"#))
+    };
+    let shape = r#"<p:sp><p:nvSpPr><p:cNvPr id="30" name="Shape 30"><a:hlinkClick r:id="rId4"/></p:cNvPr><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="1" y="2"/><a:ext cx="3" cy="4"/></a:xfrm></p:spPr></p:sp>"#;
+    let alone = notes_deck(&linked("", "rId3"), &notes_rels(&[("rId3", "hyperlink", "https://example.org/words", true)]), &[]);
+    let beside = notes_deck(
+        &linked(&format!("{}{shape}", picture(20, "rId3")), "rId5"),
+        &notes_rels(&[
+            ("rId3", "image", "../media/image9.png", false),
+            ("rId4", "hyperlink", "https://example.org/shape", true),
+            ("rId5", "hyperlink", "https://example.org/words", true),
+        ]),
+        &[("ppt/media/image9.png", PNG_A)],
+    );
+    for (src, pictures) in [(alone, vec![]), (beside, vec![PNG_A.to_vec()])] {
+        let saved = deckcraft_pptx::export(&deckcraft_pptx::import(&src).expect("import")).expect("export");
+        let again = deckcraft_pptx::import(&saved).expect("reimport");
+        assert_eq!(again.slides[0].notes.text(), "Speaker words");
+        assert_eq!(link_after(&saved, r#"name="Notes Placeholder 2""#).as_deref(), Some("https://example.org/words"));
+        assert_eq!(picture_bytes(&saved), pictures);
+        if !pictures.is_empty() {
+            assert_eq!(link_after(&saved, r#"name="Shape 30""#).as_deref(), Some("https://example.org/shape"));
+        }
+    }
+}
+
 #[test]
 fn a_picture_whose_part_is_missing_leaves_the_rest_of_the_page() {
     let src = notes_deck(&page_xml(&picture(20, "rId9")), &notes_rels(&[("rId9", "image", "../media/missing.png", false)]), &[]);
@@ -479,6 +521,7 @@ fn an_empty_picture_is_not_taken_for_a_link_with_no_bytes() {
     let rels = String::from_utf8(entry(&saved, "ppt/notesSlides/_rels/notesSlide1.xml.rels")).expect("utf8");
     let image_links: Vec<&str> = rels.split("<Relationship ").filter(|e| e.contains("/image\"") && e.contains("External")).collect();
     assert!(image_links.is_empty(), "an empty picture became a link to the web: {image_links:?}");
+    assert_eq!(p.slides[0].notes_parts.len(), 1, "the picture with nothing in it is not kept, nor what it names: {:?}", p.slides[0].notes_parts);
     assert!(rels.contains(r#"Target="https://example.org/x" TargetMode="External""#), "the hyperlink stays: {rels}");
 }
 

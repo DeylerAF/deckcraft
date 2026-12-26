@@ -179,9 +179,20 @@ fn escape(text: &str) -> String {
 
 /// The page with the slide's own shapes, the number of the slide and unique shape ids. `kept` is
 /// the output of [`keep`]; `written` the notes part craft-pptx wrote for the slide. `renames` gives
-/// the new relationship id of each kept one (see [`renames`]); a shape that names any other is left out.
+/// the new relationship id of each kept one (see [`renames`]); a kept shape that names any other is left out.
+/// What craft-pptx wrote names the relationships of its own part: a link in the notes text keeps its id.
 pub fn compose(kept: &str, written: &[u8], number: u32, renames: &[(String, String)]) -> Option<Vec<u8>> {
-    let kept = craft_drawingml::xmlx::parse(kept.as_bytes()).ok()?;
+    let mut kept = craft_drawingml::xmlx::parse(kept.as_bytes()).ok()?;
+    drop_unrelated(&mut kept, renames);
+    walk_mut(&mut kept, &mut |e| {
+        for (k, v) in e.attrs.iter_mut() {
+            if k.starts_with("r:")
+                && let Some((_, new)) = renames.iter().find(|(old, _)| old == v)
+            {
+                *v = new.clone();
+            }
+        }
+    });
     let mut page = craft_drawingml::xmlx::parse(written).ok()?;
     let written_tree = page.child(Local("cSld"))?.child(Local("spTree"))?.clone();
     let (mut img, mut body) = (None, None);
@@ -225,16 +236,6 @@ pub fn compose(kept: &str, written: &[u8], number: u32, renames: &[(String, Stri
     if !has_body && let Some(w) = body {
         tree.children.push(Node::El(w));
     }
-    drop_unrelated(&mut tree, renames);
-    walk_mut(&mut tree, &mut |e| {
-        for (k, v) in e.attrs.iter_mut() {
-            if k.starts_with("r:")
-                && let Some((_, new)) = renames.iter().find(|(old, _)| old == v)
-            {
-                *v = new.clone();
-            }
-        }
-    });
     // A shape keeps its number, since a connector names the shapes it joins by theirs. One that is
     // there a second time gets a free one.
     let mut taken = std::collections::HashSet::new();

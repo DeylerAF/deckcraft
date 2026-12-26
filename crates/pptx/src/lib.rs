@@ -661,7 +661,7 @@ fn post_import_notes(bytes: &[u8], pres: &mut Presentation) {
 
 /// The media item of one relationship of a notes page, read into the model: a picture (kept with its bytes, the same
 /// picture as the slide's when the bytes are the same) or a link to the outside (a media item with a link and no bytes).
-/// `None` for any other kind, or a relationship whose part is not in the package.
+/// `None` for any other kind, or a relationship whose part is not in the package or has nothing in it.
 fn notes_rel(
     rels: &craft_opc::Rels,
     rid: &str,
@@ -693,7 +693,7 @@ fn notes_rel(
         return None;
     }
     let part = rel.target.clone();
-    let data = pkg.read_limited(&part, craft_pptx::MAX_PART).ok()??;
+    let data = pkg.read_limited(&part, craft_pptx::MAX_PART).ok()?.filter(|data| !data.is_empty())?;
     let name = craft_opc::file_of(&part).to_string();
     let content = types.of(&part).filter(|ct| !ct.is_empty()).map_or_else(|| notes_page::picture_type(&name).to_string(), str::to_string);
     let id = pres.add_media(&name, &content, data)?;
