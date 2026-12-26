@@ -434,3 +434,21 @@ fn a_duplicated_slide_keeps_its_notes_picture_once() {
     assert_eq!(again.slides.len(), 2);
     assert_eq!(again.slides[1].notes_parts.len(), 1);
 }
+
+#[test]
+fn an_empty_picture_is_not_taken_for_a_link_with_no_bytes() {
+    // A link has no bytes, so an empty picture part looks like one unless the import keeps the two apart: the
+    // picture would then be written as an external relationship to the link's address.
+    let link = r#"<p:sp><p:nvSpPr><p:cNvPr id="30" name="Link"><a:hlinkClick r:id="rId20"/></p:cNvPr><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="1" y="2"/><a:ext cx="3" cy="4"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>Go</a:t></a:r></a:p></p:txBody></p:sp>"#;
+    let src = notes_deck(
+        &page_xml(&format!("{link}{}", picture(20, "rId9"))),
+        &notes_rels(&[("rId20", "hyperlink", "https://example.org/x", true), ("rId9", "image", "../media/image9.png", false)]),
+        &[("ppt/media/image9.png", b"")],
+    );
+    let p = deckcraft_pptx::import(&src).expect("import");
+    let saved = deckcraft_pptx::export(&p).expect("export");
+    let rels = String::from_utf8(entry(&saved, "ppt/notesSlides/_rels/notesSlide1.xml.rels")).expect("utf8");
+    let image_links: Vec<&str> = rels.split("<Relationship ").filter(|e| e.contains("/image\"") && e.contains("External")).collect();
+    assert!(image_links.is_empty(), "an empty picture became a link to the web: {image_links:?}");
+    assert!(rels.contains(r#"Target="https://example.org/x" TargetMode="External""#), "the hyperlink stays: {rels}");
+}

@@ -1146,9 +1146,10 @@ impl Presentation {
     pub fn media(&self, id: MediaId) -> Option<&MediaItem> {
         self.media.iter().find(|m| m.id == id)
     }
-    /// Add media bytes, reusing an identical existing item.
+    /// Add media bytes, reusing an identical existing item. A link has no bytes, so it is never reused: empty bytes
+    /// (a damaged, zero-byte part) must not turn into a link to some address.
     pub fn add_media(&mut self, name: &str, content_type: &str, data: Vec<u8>) -> Option<MediaId> {
-        if let Some(m) = self.media.iter().find(|m| m.data.len() == data.len() && *m.data == data) {
+        if let Some(m) = self.media.iter().find(|m| m.link.is_none() && m.data.len() == data.len() && *m.data == data) {
             return Some(m.id);
         }
         let id = MediaId(self.alloc_id()?);
