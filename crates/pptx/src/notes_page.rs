@@ -20,8 +20,8 @@ pub type Part = (String, String, MediaId);
 pub type Resolve<'a> = &'a mut dyn FnMut(&str) -> Option<(String, MediaId)>;
 
 /// The notes page of a slide: its `p:spTree` as XML, and the relationships the kept shapes use. `root` is the `p:notes`
-/// element of the page. A shape that names a relationship `resolve` cannot keep is left out, as a group does only for
-/// that member; the rest of the page stays.
+/// element of the page. A shape that needs a relationship `resolve` cannot keep is left out, a group loses only that
+/// member, and a shape only the link or the extension that needs one.
 pub fn keep(root: &El, resolve: Resolve) -> Option<(String, Vec<Part>)> {
     let tree = root.child(Local("cSld"))?.child(Local("spTree"))?;
     let source = tree.elements().position(|sp| is_sp(sp) && is_body(sp) && sp.child(Local("txBody")).is_some());
@@ -39,43 +39,38 @@ pub fn keep(root: &El, resolve: Resolve) -> Option<(String, Vec<Part>)> {
 }
 
 /// One element of a page, or `None` when it needs a relationship that cannot be kept. `parts` gets the relationships
-/// of the element when it is kept, and nothing of a left-out one.
+/// of the element when it is kept, each once, and nothing of a left-out one.
 fn keep_el(e: &El, resolve: Resolve, parts: &mut Vec<Part>) -> Option<El> {
     let mark = parts.len();
-    let kept = if local(&e.name) == "grpSp" { keep_group(e, resolve, parts) } else { relations_kept(e, resolve, parts).then(|| e.clone()) };
-    if kept.is_none() {
-        parts.truncate(mark);
-    }
-    kept
-}
-
-/// A group with the members that can be kept. Its own properties must be kept, or the group is left out.
-fn keep_group(g: &El, resolve: Resolve, parts: &mut Vec<Part>) -> Option<El> {
-    let mut out = g.clone();
-    out.children.clear();
-    for n in &g.children {
+    let mut kept = El { name: e.name.clone(), attrs: e.attrs.clone(), children: Vec::with_capacity(e.children.len()) };
+    let mut whole = relations(e).all(|rid| part_kept(rid, resolve, parts));
+    for n in &e.children {
         match n {
-            Node::El(c) if matches!(local(&c.name), "nvGrpSpPr" | "grpSpPr") => {
-                if !relations_kept(c, resolve, parts) {
-                    return None;
-                }
-                out.children.push(n.clone());
-            }
-            Node::El(c) => {
-                if let Some(kept) = keep_el(c, resolve, parts) {
-                    out.children.push(Node::El(kept));
-                }
-            }
-            other => out.children.push(other.clone()),
+            Node::El(c) => match keep_el(c, resolve, parts) {
+                Some(c) => kept.children.push(Node::El(c)),
+                None => whole &= can_go(e, c),
+            },
+            other => kept.children.push(other.clone()),
         }
     }
-    Some(out)
+    if !whole {
+        parts.truncate(mark);
+    }
+    whole.then_some(kept)
 }
 
-/// Whether every relationship that `e` and its descendants name can be kept, adding each to `parts` once.
-fn relations_kept(e: &El, resolve: Resolve, parts: &mut Vec<Part>) -> bool {
-    e.attrs.iter().filter(|(k, _)| k.starts_with("r:")).all(|(_, rid)| part_kept(rid, resolve, parts))
-        && e.elements().all(|c| relations_kept(c, resolve, parts))
+/// The relationships an element itself names. An empty id names none: a link that is an action has it.
+fn relations(e: &El) -> impl Iterator<Item = &str> {
+    e.attrs.iter().filter(|(k, rid)| k.starts_with("r:") && !rid.is_empty()).map(|(_, rid)| rid.as_str())
+}
+
+/// Whether `part` can be left out of `e` by itself: a member of a group, a link, or what an extension or another
+/// program adds to a shape.
+fn can_go(e: &El, part: &El) -> bool {
+    match local(&part.name) {
+        "hlinkClick" | "hlinkHover" | "hlinkMouseOver" | "ext" | "custDataLst" => true,
+        name => local(&e.name) == "grpSp" && !matches!(name, "nvGrpSpPr" | "grpSpPr"),
+    }
 }
 
 fn part_kept(rid: &str, resolve: Resolve, parts: &mut Vec<Part>) -> bool {
@@ -295,7 +290,7 @@ fn drop_unrelated(e: &mut El, renames: &[(String, String)]) {
 }
 
 fn names_unrelated(e: &El, renames: &[(String, String)]) -> bool {
-    e.attrs.iter().any(|(k, v)| k.starts_with("r:") && !renames.iter().any(|(old, _)| old == v)) || e.elements().any(|c| names_unrelated(c, renames))
+    relations(e).any(|rid| !renames.iter().any(|(old, _)| old == rid)) || e.elements().any(|c| names_unrelated(c, renames))
 }
 
 /// The shape craft-pptx wrote, with the properties and the name of the shape the page had.
@@ -369,7 +364,7 @@ fn has_xfrm(sppr: &El) -> bool {
 }
 
 /// A part that needs a relationship (any `r:` attribute inside). The shapes the page keeps relate
-/// their own (see [`relations_kept`]); the placeholders the export fills in keep none.
+/// their own (see [`keep_el`]); the placeholders the export fills in keep none.
 fn has_rel(e: &El) -> bool {
     e.attrs.iter().any(|(k, _)| k.starts_with("r:")) || e.elements().any(has_rel)
 }

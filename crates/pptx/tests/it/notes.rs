@@ -400,6 +400,35 @@ fn a_picture_whose_part_is_missing_leaves_the_rest_of_the_page() {
     assert!(!written.contains("r:embed") && written.contains("sldNum"), "{written}");
 }
 
+/// A link to a slide, an action, and the layer that the effects of a picture are worked out from: the page cannot keep
+/// the first and the last, and their shape and their picture stay without them.
+#[test]
+fn a_shape_of_the_notes_page_loses_only_the_link_that_cannot_be_kept() {
+    let link = |id: u32, link: &str| {
+        format!(
+            r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="Shape {id}">{link}</p:cNvPr><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="1" y="2"/><a:ext cx="3" cy="4"/></a:xfrm></p:spPr></p:sp>"#
+        )
+    };
+    let layer = r#"<a:extLst><a:ext uri="{BEBA8EAE-BF5A-486C-A8C5-ECC9F3942E4B}"><a14:imgProps xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"><a14:imgLayer r:embed="rId11"/></a14:imgProps></a:ext></a:extLst>"#;
+    let shapes = [
+        link(30, r#"<a:hlinkClick r:id="rId9" action="ppaction://hlinksldjump"/>"#),
+        link(31, r#"<a:hlinkClick r:id="" action="ppaction://hlinkshowjump?jump=nextslide"/>"#),
+        picture(20, "rId10").replace(r#"<a:blip r:embed="rId10"/>"#, &format!(r#"<a:blip r:embed="rId10">{layer}</a:blip>"#)),
+    ];
+    let rels = notes_rels(&[
+        ("rId9", "slide", "../slides/slide1.xml", false),
+        ("rId10", "image", "../media/image9.png", false),
+        ("rId11", "http://schemas.microsoft.com/office/2007/relationships/hdphoto", "../media/hdphoto1.wdp", false),
+    ]);
+    let src = notes_deck(&page_xml(&shapes.concat()), &rels, &[("ppt/media/image9.png", PNG_A), ("ppt/media/hdphoto1.wdp", b"layer")]);
+    let saved = deckcraft_pptx::export(&deckcraft_pptx::import(&src).expect("import")).expect("export");
+    let page = String::from_utf8(entry(&saved, NOTES)).expect("utf8");
+    assert!(page.contains(r#"name="Shape 30""#) && !page.contains("hlinksldjump"), "{page}");
+    assert!(page.contains(r#"name="Shape 31""#) && page.contains(r#"action="ppaction://hlinkshowjump?jump=nextslide""#), "{page}");
+    assert!(!page.contains("imgLayer"), "{page}");
+    assert_eq!(picture_bytes(&saved), [PNG_A.to_vec()]);
+}
+
 #[test]
 fn a_picture_on_the_notes_page_survives_an_edit_of_its_text() {
     let src = notes_deck(
