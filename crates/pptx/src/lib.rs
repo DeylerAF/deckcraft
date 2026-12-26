@@ -24,7 +24,7 @@ pub use craft_pptx::MAX_TAG_BYTES;
 /// 3-D settings) instead of scanning strings.
 pub use xml::{Doc as XmlDoc, El as XmlEl, parse as parse_xml};
 
-use deckcraft_model::{Presentation, Shape, ShapeKind, defaults};
+use deckcraft_model::{MediaId, Presentation, Shape, ShapeKind, defaults};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PptxError {
@@ -640,11 +640,64 @@ fn post_import_notes(bytes: &[u8], pres: &mut Presentation) {
         }
         let Ok(Some(nb)) = pkg.read_limited(&notes, craft_pptx::MAX_XML_PART as u64) else { continue };
         let Ok(ne) = craft_drawingml::xmlx::parse(&nb) else { continue };
+        let rels = pkg.rels(&notes).unwrap_or_default();
+        let types = pkg
+            .read_optional_limited("[Content_Types].xml", craft_pptx::MAX_XML_PART as u64)
+            .unwrap_or(None)
+            .map(|bytes| craft_opc::ContentTypes::parse(&bytes))
+            .unwrap_or_default();
+        let mut known: std::collections::HashMap<String, Option<(String, MediaId)>> = std::collections::HashMap::new();
+        let kept = notes_page::keep(&ne, &mut |rid: &str| {
+            known.entry(rid.to_string()).or_insert_with(|| notes_rel(&rels, rid, &mut pkg, &types, pres)).clone()
+        });
         let Some(slide_arc) = pres.slides.get_mut(i) else { break };
-        if let Some(page) = notes_page::keep(&ne) {
-            std::sync::Arc::make_mut(slide_arc).notes_page = Some(page);
+        if let Some((page, parts)) = kept {
+            let slide = std::sync::Arc::make_mut(slide_arc);
+            slide.notes_page = Some(page);
+            slide.notes_parts = parts;
         }
     }
+}
+
+/// The media item of one relationship of a notes page, read into the model: a picture (kept with its bytes, the same
+/// picture as the slide's when the bytes are the same) or a link to the outside (a media item with a link and no bytes).
+/// `None` for any other kind, or a relationship whose part is not in the package.
+fn notes_rel(
+    rels: &craft_opc::Rels,
+    rid: &str,
+    pkg: &mut craft_opc::LazyPackage,
+    types: &craft_opc::ContentTypes,
+    pres: &mut Presentation,
+) -> Option<(String, MediaId)> {
+    let rel = rels.by_id(rid)?;
+    if rel.external {
+        let kind = rel.kind();
+        if !matches!(kind, "hyperlink" | "image") {
+            return None;
+        }
+        let link = rel.target.clone();
+        if let Some(item) = pres.media.iter().find(|m| m.data.is_empty() && m.link.as_deref() == Some(link.as_str())) {
+            return Some((kind.to_string(), item.id));
+        }
+        let id = MediaId(pres.alloc_id()?);
+        pres.media.push(deckcraft_model::MediaItem {
+            id,
+            name: link.clone(),
+            content_type: String::new(),
+            data: std::sync::Arc::new(vec![]),
+            link: Some(link),
+        });
+        return Some((kind.to_string(), id));
+    }
+    if rel.kind() != "image" {
+        return None;
+    }
+    let part = rel.target.clone();
+    let data = pkg.read_limited(&part, craft_pptx::MAX_PART).ok()??;
+    let name = craft_opc::file_of(&part).to_string();
+    let content = types.of(&part).filter(|ct| !ct.is_empty()).map_or_else(|| notes_page::picture_type(&name).to_string(), str::to_string);
+    let id = pres.add_media(&name, &content, data)?;
+    Some(("image".to_string(), id))
 }
 
 fn span_ms(a: &deckcraft_model::anim::Animation) -> u32 {
@@ -1128,12 +1181,20 @@ fn patch_exported_slides(p: &Presentation, exported: &craft_pptx::Presentation, 
                         parts.commit(plan, &played, &mut patches);
                     }
                 }
-                if let Some(page) = notes.and_then(|s| s.notes_page.as_deref())
+                if let Some(slide) = notes
+                    && let Some(page) = slide.notes_page.as_deref()
                     && let Some(part) = pkg.rels(target).first("notesSlide").map(|r| r.target.clone())
                     && let Some(written) = pkg.get(&part)
-                    && let Some(xml) = notes_page::compose(page, written, p.slide_number(i))
                 {
-                    patches.insert(part, xml);
+                    // The pictures and links of the page are related under ids free in the notes part, and the page names them so.
+                    let rels_now = notes_page::current_rels(&patches, &pkg, &part);
+                    let renames = notes_page::renames(rels_now.as_deref(), &part, &slide.notes_parts, |m| {
+                        parts.item(m).is_some_and(|item| !item.data.is_empty() || item.link.is_some())
+                    });
+                    if let Some(xml) = notes_page::compose(page, written, p.slide_number(i), &renames) {
+                        patches.insert(part.clone(), xml);
+                        notes_page::relate(&pkg, &mut patches, &mut parts, &part, &slide.notes_parts, &renames);
+                    }
                 }
                 patches.insert(target.to_string(), patched);
             }

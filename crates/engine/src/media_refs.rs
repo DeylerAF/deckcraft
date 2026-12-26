@@ -211,7 +211,7 @@ macro_rules! walkers {
             }
         }
 
-        /// A slide: shapes, background, transition and animation sounds, notes.
+        /// A slide: shapes, background, transition and animation sounds, notes and the notes page's parts.
         pub fn slide(s: &$($m)? Slide, f: &mut F) {
             shapes(&$($m)? s.shapes, f);
             background(&$($m)? s.background, f);
@@ -226,6 +226,10 @@ macro_rules! walkers {
                 }
             }
             text(&$($m)? s.notes, f);
+            // The pictures and links of the notes page (see `Slide::notes_parts`).
+            for (_, _, id) in &$($m)? s.notes_parts {
+                f(id);
+            }
         }
 
         pub fn layout(l: &$($m)? Layout, f: &mut F) {
@@ -395,6 +399,17 @@ mod tests {
         let mut got = slide_media(&s);
         got.sort();
         assert_eq!(got, (9101..=9108).map(MediaId).collect::<Vec<_>>());
+    }
+
+    /// The pictures and links of a notes page are media items of the slide, so a clean-up keeps them and a rewrite
+    /// (a copy into another deck) moves them with it.
+    #[test]
+    fn a_notes_page_part_is_a_reference() {
+        let slide = deckcraft_model::Slide { notes_parts: vec![("rId9".into(), "image".into(), MediaId(9201))], ..Default::default() };
+        assert_eq!(slide_media(&slide), vec![MediaId(9201)]);
+        let mut moved = slide.clone();
+        visit_mut::slide(&mut moved, &mut |id: &mut MediaId| id.0 += 100);
+        assert_eq!(moved.notes_parts, vec![("rId9".into(), "image".into(), MediaId(9301))]);
     }
 
     /// SmartArt and OLE objects keep their parts as media items (#209); those count as used.

@@ -4,8 +4,8 @@
 use std::io::{Cursor, Read, Write};
 use std::sync::Arc;
 
-use deckcraft_model::defaults;
 use deckcraft_model::text::{Bullet, ParaProps, TextBody};
+use deckcraft_model::{MediaId, ShapeKind, defaults};
 
 const NOTES: &str = "ppt/notesSlides/notesSlide1.xml";
 
@@ -179,4 +179,258 @@ fn a_notes_page_stays_with_its_own_slide_when_an_earlier_slide_is_lost() {
     assert_eq!(q.slides[0].notes.text(), "second", "the surviving slide keeps its own notes");
     let page = q.slides[0].notes_page.clone().unwrap_or_default();
     assert!(!page.contains("first footer"), "the lost slide's footer must not move to the next slide: {page}");
+}
+
+// A notes page's pictures and links: they stay with the page, with their bytes, under the relationship ids the notes
+// part has free.
+
+const PNG_A: &[u8] = b"\x89PNG\r\n\x1a\nthe first picture";
+const PNG_B: &[u8] = b"\x89PNG\r\n\x1a\nthe second picture";
+
+/// A notes page with the slide number and the speaker words, and `shapes` after them.
+fn page_xml(shapes: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:notes xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Slide Image Placeholder 1"/><p:cNvSpPr/><p:nvPr><p:ph type="sldImg"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Notes Placeholder 2"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>Speaker words</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="Slide Number Placeholder 3"/><p:cNvSpPr/><p:nvPr><p:ph type="sldNum" sz="quarter" idx="10"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:fld id="{{1}}" type="slidenum"><a:rPr lang="en-US"/><a:t>7</a:t></a:fld></a:p></p:txBody></p:sp>{shapes}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>"#
+    )
+}
+
+/// A picture of the page: its shape id and the relationship id it names.
+fn picture(shape_id: u32, rid: &str) -> String {
+    format!(
+        r#"<p:pic><p:nvPicPr><p:cNvPr id="{shape_id}" name="Picture {shape_id}"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="6400000" y="6000000"/><a:ext cx="1200000" cy="750000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#
+    )
+}
+
+/// The notes part's relationships: the notes master and the slide under their usual ids, and `extra` as given
+/// (id, kind, target, external).
+fn notes_rels(extra: &[(&str, &str, &str, bool)]) -> String {
+    notes_rels_with_ids("rId1", "rId2", extra)
+}
+
+/// [`notes_rels`] with the ids of the notes master and the slide given.
+fn notes_rels_with_ids(master: &str, slide: &str, extra: &[(&str, &str, &str, bool)]) -> String {
+    const RT: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
+    let mut out = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="{master}" Type="{RT}notesMaster" Target="../notesMasters/notesMaster1.xml"/><Relationship Id="{slide}" Type="{RT}slide" Target="../slides/slide1.xml"/>"#
+    );
+    for (id, kind, target, external) in extra {
+        let mode = if *external { r#" TargetMode="External""# } else { "" };
+        let ty = if kind.starts_with("http") { kind.to_string() } else { format!("{RT}{kind}") };
+        out.push_str(&format!(r#"<Relationship Id="{id}" Type="{ty}" Target="{target}"{mode}/>"#));
+    }
+    out.push_str("</Relationships>");
+    out
+}
+
+/// Every entry of a package, by name.
+fn entries(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut z = zip::ZipArchive::new(Cursor::new(bytes)).expect("zip");
+    (0..z.len())
+        .map(|i| {
+            let mut f = z.by_index(i).expect("entry");
+            let mut data = vec![];
+            f.read_to_end(&mut data).expect("read");
+            (f.name().to_string(), data)
+        })
+        .collect()
+}
+
+fn entry(bytes: &[u8], name: &str) -> Vec<u8> {
+    entries(bytes).into_iter().find(|(n, _)| n == name).map(|(_, d)| d).unwrap_or_else(|| panic!("no {name}"))
+}
+
+/// The package with `set` replacing or adding its entries, and a `png` default when the content types lack one.
+fn with_entries(bytes: &[u8], set: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut all = entries(bytes);
+    for (name, data) in set {
+        match all.iter_mut().find(|(n, _)| n == name) {
+            Some(slot) => slot.1 = data.clone(),
+            None => all.push((name.to_string(), data.clone())),
+        }
+    }
+    let types = String::from_utf8(all.iter().find(|(n, _)| n == "[Content_Types].xml").expect("types").1.clone()).expect("utf8");
+    if !types.contains(r#"Extension="png""#) {
+        let fixed = types.replacen("</Types>", r#"<Default Extension="png" ContentType="image/png"/></Types>"#, 1);
+        all.iter_mut().find(|(n, _)| n == "[Content_Types].xml").expect("types").1 = fixed.into_bytes();
+    }
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, data) in &all {
+        out.start_file(name.as_str(), zip::write::SimpleFileOptions::default()).expect("start");
+        out.write_all(data).expect("write");
+    }
+    out.finish().expect("finish").into_inner()
+}
+
+/// A deck with one notes slide whose page is `page`, its relationships `rels`, and the media parts `media` (name, bytes).
+fn notes_deck(page: &str, rels: &str, media: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut p = defaults::new_presentation(None);
+    Arc::make_mut(&mut p.slides[0]).notes = TextBody::from_text("placeholder");
+    let base = deckcraft_pptx::export(&p).expect("export");
+    let mut set: Vec<(&str, Vec<u8>)> =
+        vec![(NOTES, page.as_bytes().to_vec()), ("ppt/notesSlides/_rels/notesSlide1.xml.rels", rels.as_bytes().to_vec())];
+    for (name, data) in media {
+        set.push((name, data.to_vec()));
+    }
+    with_entries(&base, &set)
+}
+
+/// The pictures of the notes page of a package, in the page's order: each relationship id the page names, and the bytes
+/// of the part that relationship leads to.
+fn notes_pictures(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let page = String::from_utf8(entry(bytes, NOTES)).expect("utf8");
+    let rels = String::from_utf8(entry(bytes, "ppt/notesSlides/_rels/notesSlide1.xml.rels")).expect("utf8");
+    let mut out = vec![];
+    for chunk in page.split(r#"r:embed=""#).skip(1) {
+        let rid = chunk.split('"').next().expect("id").to_string();
+        let target = rel_target(&rels, &rid).unwrap_or_else(|| panic!("the page names {rid}, which the part does not relate: {rels}"));
+        let part = target.trim_start_matches("../").to_string();
+        out.push((rid, entry(bytes, &format!("ppt/{part}"))));
+    }
+    out
+}
+
+/// The bytes of the pictures of the notes page, in the page's order.
+fn picture_bytes(bytes: &[u8]) -> Vec<Vec<u8>> {
+    notes_pictures(bytes).into_iter().map(|(_, data)| data).collect()
+}
+
+/// The target of the relationship `rid` in a relationships part.
+fn rel_target(rels: &str, rid: &str) -> Option<String> {
+    let element = rels.split("<Relationship ").find(|e| e.contains(&format!(r#"Id="{rid}""#)))?;
+    let target = element.split(r#"Target=""#).nth(1)?;
+    Some(target.split('"').next()?.to_string())
+}
+
+#[test]
+fn a_picture_of_the_notes_page_keeps_its_bytes_through_a_round_trip() {
+    let src = notes_deck(
+        &page_xml(&picture(20, "rId9")),
+        &notes_rels(&[("rId9", "image", "../media/image9.png", false)]),
+        &[("ppt/media/image9.png", PNG_A)],
+    );
+    let p = deckcraft_pptx::import(&src).expect("import");
+    let slide = &p.slides[0];
+    assert_eq!(slide.notes_parts.len(), 1, "the picture is a part of the model: {:?}", slide.notes_parts);
+    assert!(slide.notes_page.as_deref().is_some_and(|page| page.contains(r#"r:embed="rId9""#)), "{:?}", slide.notes_page);
+    let saved = deckcraft_pptx::export(&p).expect("export");
+    assert_eq!(picture_bytes(&saved), vec![PNG_A.to_vec()]);
+    let again = deckcraft_pptx::import(&saved).expect("reimport");
+    assert_eq!(again.slides[0].notes_parts.len(), 1);
+    let item = again.media.iter().find(|m| m.id == again.slides[0].notes_parts[0].2).expect("the picture's item");
+    assert_eq!(item.data.as_slice(), PNG_A);
+}
+
+#[test]
+fn two_pictures_with_ids_that_clash_with_the_written_ones_stay_apart() {
+    // The file's ids rId1 and rId2 are the pictures, and craft-pptx writes rId1 and rId2 for the notes master and the
+    // slide: the pictures' ids clash with the written ones. The first picture's shape id is the slide image placeholder's.
+    let rels =
+        notes_rels_with_ids("rId3", "rId4", &[("rId1", "image", "../media/image1.png", false), ("rId2", "image", "../media/image2.png", false)]);
+    let shapes = format!("{}{}", picture(2, "rId1"), picture(21, "rId2"));
+    let src = notes_deck(&page_xml(&shapes), &rels, &[("ppt/media/image1.png", PNG_A), ("ppt/media/image2.png", PNG_B)]);
+    let p = deckcraft_pptx::import(&src).expect("import");
+    let saved = deckcraft_pptx::export(&p).expect("export");
+    let pictures = notes_pictures(&saved);
+    assert_eq!(picture_bytes(&saved), vec![PNG_A.to_vec(), PNG_B.to_vec()], "both pictures, in order");
+    assert_ne!(pictures[0].0, pictures[1].0, "two relationships, two ids");
+    let page = String::from_utf8(entry(&saved, NOTES)).expect("utf8");
+    let ids: Vec<&str> = page.split(r#"<p:cNvPr id=""#).skip(1).map(|c| c.split('"').next().unwrap_or("")).collect();
+    let unique: std::collections::HashSet<&&str> = ids.iter().collect();
+    assert_eq!(ids.len(), unique.len(), "shape ids unique: {ids:?}");
+}
+
+#[test]
+fn the_same_picture_on_the_slide_and_on_its_notes_is_one_part() {
+    let mut p = defaults::new_presentation(None);
+    let media = p.add_media("pic.png", "image/png", PNG_A.to_vec()).expect("media");
+    let id = p.alloc_id().expect("id");
+    let mut pic = deckcraft_model::Shape { id: deckcraft_model::ShapeId(id), name: "Picture".into(), ..Default::default() };
+    pic.kind = ShapeKind::Picture { fill: deckcraft_model::style::PictureFill { media, ..Default::default() } };
+    let s = Arc::make_mut(&mut p.slides[0]);
+    s.shapes.push(pic);
+    s.has_notes_slide = true;
+    s.notes = TextBody::from_text("words");
+    s.notes_page = Some(page_xml(&picture(20, "rId9")));
+    s.notes_parts = vec![("rId9".into(), "image".into(), media)];
+    let saved = deckcraft_pptx::export(&p).expect("export");
+    let copies = entries(&saved).iter().filter(|(_, data)| data.as_slice() == PNG_A).count();
+    assert_eq!(copies, 1, "one part for the bytes, however many show it");
+    assert_eq!(picture_bytes(&saved), vec![PNG_A.to_vec()]);
+}
+
+#[test]
+fn a_link_on_the_notes_page_stays_external_with_its_address() {
+    let url = "https://example.com/a?b=1&c=2";
+    let mut p = defaults::new_presentation(None);
+    let id = MediaId(p.alloc_id().expect("id"));
+    p.media.push(deckcraft_model::MediaItem { id, name: url.into(), content_type: String::new(), data: Arc::new(vec![]), link: Some(url.into()) });
+    let s = Arc::make_mut(&mut p.slides[0]);
+    s.has_notes_slide = true;
+    s.notes = TextBody::from_text("words");
+    s.notes_page = Some(page_xml(
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="30" name="Link"><a:hlinkClick r:id="rId9"/></p:cNvPr><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="1" y="2"/><a:ext cx="3" cy="4"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>Go</a:t></a:r></a:p></p:txBody></p:sp>"#,
+    ));
+    s.notes_parts = vec![("rId9".into(), "hyperlink".into(), id)];
+    let saved = deckcraft_pptx::export(&p).expect("export");
+    let page = String::from_utf8(entry(&saved, NOTES)).expect("utf8");
+    let rels = String::from_utf8(entry(&saved, "ppt/notesSlides/_rels/notesSlide1.xml.rels")).expect("utf8");
+    let rid = page.split(r#"<a:hlinkClick r:id=""#).nth(1).and_then(|c| c.split('"').next()).expect("the link names a relationship");
+    assert_ne!(rid, "rId9", "the page's id is renamed, since rId9 may be taken: {page}");
+    let element = rels.split("<Relationship ").find(|e| e.contains(&format!(r#"Id="{rid}""#))).expect("the relationship");
+    assert!(element.contains("/hyperlink\"") && element.contains(r#"TargetMode="External""#), "{element}");
+    assert!(element.contains("https://example.com/a?b=1&amp;c=2"), "the address, escaped in XML: {element}");
+    let again = deckcraft_pptx::import(&saved).expect("reimport");
+    let linked = again.media.iter().find(|m| m.id == again.slides[0].notes_parts[0].2).expect("the link");
+    assert_eq!(linked.link.as_deref(), Some(url));
+    assert!(linked.data.is_empty());
+}
+
+#[test]
+fn a_picture_whose_part_is_missing_leaves_the_rest_of_the_page() {
+    let src = notes_deck(&page_xml(&picture(20, "rId9")), &notes_rels(&[("rId9", "image", "../media/missing.png", false)]), &[]);
+    let p = deckcraft_pptx::import(&src).expect("import");
+    let slide = &p.slides[0];
+    assert!(slide.notes_parts.is_empty(), "{:?}", slide.notes_parts);
+    let page = slide.notes_page.as_deref().expect("the page is kept");
+    assert!(!page.contains("r:embed") && !page.contains("<p:pic"), "{page}");
+    assert!(page.contains(r#"type="sldNum""#), "the slide number stays: {page}");
+    let saved = deckcraft_pptx::export(&p).expect("export");
+    let written = String::from_utf8(entry(&saved, NOTES)).expect("utf8");
+    assert!(!written.contains("r:embed") && written.contains("sldNum"), "{written}");
+}
+
+#[test]
+fn a_picture_on_the_notes_page_survives_an_edit_of_its_text() {
+    let src = notes_deck(
+        &page_xml(&picture(20, "rId9")),
+        &notes_rels(&[("rId9", "image", "../media/image9.png", false)]),
+        &[("ppt/media/image9.png", PNG_A)],
+    );
+    let mut p = deckcraft_pptx::import(&src).expect("import");
+    Arc::make_mut(&mut p.slides[0]).notes = TextBody::from_text("Edited words");
+    let saved = deckcraft_pptx::export(&p).expect("export");
+    let again = deckcraft_pptx::import(&saved).expect("reimport");
+    assert_eq!(again.slides[0].notes.text(), "Edited words");
+    assert_eq!(picture_bytes(&saved), vec![PNG_A.to_vec()]);
+}
+
+#[test]
+fn a_duplicated_slide_keeps_its_notes_picture_once() {
+    let src = notes_deck(
+        &page_xml(&picture(20, "rId9")),
+        &notes_rels(&[("rId9", "image", "../media/image9.png", false)]),
+        &[("ppt/media/image9.png", PNG_A)],
+    );
+    let mut p = deckcraft_pptx::import(&src).expect("import");
+    let mut copy = (*p.slides[0]).clone();
+    copy.id = deckcraft_model::SlideId(1_000_002);
+    p.slides.push(Arc::new(copy));
+    let saved = deckcraft_pptx::export(&p).expect("export");
+    assert_eq!(entries(&saved).iter().filter(|(_, data)| data.as_slice() == PNG_A).count(), 1);
+    let second = String::from_utf8(entry(&saved, "ppt/notesSlides/_rels/notesSlide2.xml.rels")).expect("utf8");
+    assert!(second.contains("image"), "the second notes page relates the picture too: {second}");
+    let again = deckcraft_pptx::import(&saved).expect("reimport");
+    assert_eq!(again.slides.len(), 2);
+    assert_eq!(again.slides[1].notes_parts.len(), 1);
 }

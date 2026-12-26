@@ -659,6 +659,12 @@ pub struct Slide {
     /// file had no notes page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notes_page: Option<String>,
+    /// The media that the kept notes page refers to, as `(relationship id the page writes, relationship kind, media)`
+    /// (the same form as [`ShapeKind::Opaque`]'s parts). A picture is a media item with bytes; a link to the outside
+    /// (a hyperlink, a picture linked from a file) is one with no bytes and a link. A save relates the notes part to
+    /// each of them, so they count as used, and they go with the slide.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes_parts: Vec<(String, String, MediaId)>,
 }
 
 impl Default for Slide {
@@ -681,6 +687,7 @@ impl Default for Slide {
             tags: vec![],
             raw_ext: None,
             notes_page: None,
+            notes_parts: vec![],
         }
     }
 }

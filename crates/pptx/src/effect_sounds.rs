@@ -206,6 +206,32 @@ impl<'a> Parts<'a> {
     pub(crate) fn any(&self) -> bool {
         !self.added.is_empty()
     }
+
+    /// The media item of a model id, as the package writer has it.
+    pub(crate) fn item(&self, id: MediaId) -> Option<&'a craft_pptx::MediaItem> {
+        self.media.get(&id.0).copied()
+    }
+
+    /// The part that holds `data` in this save: a part of the package or one added already with the same bytes, else a
+    /// new part under `ppt/media`, which the save adds. Pictures and sounds alike: the same bytes are one part.
+    pub(crate) fn media_part(&mut self, pkg: &Package, name: &str, content: &str, data: &[u8]) -> Option<String> {
+        let existing = pkg
+            .names()
+            .filter(|n| n.starts_with("ppt/media/"))
+            .find(|n| pkg.get(n) == Some(data))
+            .map(str::to_string)
+            .or_else(|| self.added.iter().find(|(_, _, bytes)| bytes.as_slice() == data).map(|(n, _, _)| n.clone()));
+        if let Some(part) = existing {
+            return Some(part);
+        }
+        let ext =
+            name_extension(name).or_else(|| crate::notes_page::picture_extension_of(content).map(str::to_string)).unwrap_or_else(|| "bin".into());
+        let content = if content.contains('/') { content.to_string() } else { crate::notes_page::picture_type(&format!("x.{ext}")).to_string() };
+        let taken = |n: &str| self.added.iter().any(|(added, _, _)| added == n);
+        let part = (1..=u32::MAX).map(|k| format!("ppt/media/media{k}.{ext}")).find(|n| pkg.get(n).is_none() && !taken(n))?;
+        self.added.push((part.clone(), content, data.to_vec()));
+        Some(part)
+    }
 }
 
 /// The media items of the distinct sounds the animations play, in the order of the animations.

@@ -2066,6 +2066,7 @@ fn slide_from(s: craft_pptx::Slide) -> deckcraft_model::Slide {
         raw_ext: s.raw_ext,
         // The notes page is read by the wrapper after the conversion.
         notes_page: None,
+        notes_parts: vec![],
     }
 }
 

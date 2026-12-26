@@ -9,26 +9,183 @@
 //! model and from craft-pptx on export.
 
 use craft_xml::{El, Local, Node, Pat};
+use deckcraft_model::MediaId;
 
-/// The notes page of a slide: its `p:spTree` as XML. `root` is the `p:notes` element of the page.
-pub fn keep(root: &El) -> Option<String> {
+use crate::effect_sounds::Parts;
+
+/// A relationship a kept page needs: its id as the page writes it, its kind (`image`, `hyperlink`) and its media item.
+pub type Part = (String, String, MediaId);
+
+/// How a kept page's relationship is resolved on import: its kind and media item, or `None` when it cannot be kept.
+pub type Resolve<'a> = &'a mut dyn FnMut(&str) -> Option<(String, MediaId)>;
+
+/// The notes page of a slide: its `p:spTree` as XML, and the relationships the kept shapes use. `root` is the `p:notes`
+/// element of the page. A shape that names a relationship `resolve` cannot keep is left out, as a group does only for
+/// that member; the rest of the page stays.
+pub fn keep(root: &El, resolve: Resolve) -> Option<(String, Vec<Part>)> {
     let tree = root.child(Local("cSld"))?.child(Local("spTree"))?;
     let source = tree.elements().position(|sp| is_sp(sp) && is_body(sp) && sp.child(Local("txBody")).is_some());
     let mut out = El::new("p:spTree");
     out.attrs = root.attrs.iter().filter(|(k, _)| root_attr(k)).cloned().collect();
+    let mut parts = vec![];
     for (i, e) in tree.elements().enumerate() {
         if is_sp(e) && (Some(i) == source || is_img(e)) {
             out.children.push(Node::El(stub(e)));
-        } else if !has_rel(e) {
-            out.children.push(Node::El(e.clone()));
+        } else if let Some(kept) = keep_el(e, resolve, &mut parts) {
+            out.children.push(Node::El(kept));
         }
     }
-    Some(out.to_xml())
+    Some((out.to_xml(), parts))
+}
+
+/// One element of a page, or `None` when it needs a relationship that cannot be kept. `parts` gets the relationships
+/// of the element when it is kept, and nothing of a left-out one.
+fn keep_el(e: &El, resolve: Resolve, parts: &mut Vec<Part>) -> Option<El> {
+    let mark = parts.len();
+    let kept = if local(&e.name) == "grpSp" { keep_group(e, resolve, parts) } else { relations_kept(e, resolve, parts).then(|| e.clone()) };
+    if kept.is_none() {
+        parts.truncate(mark);
+    }
+    kept
+}
+
+/// A group with the members that can be kept. Its own properties must be kept, or the group is left out.
+fn keep_group(g: &El, resolve: Resolve, parts: &mut Vec<Part>) -> Option<El> {
+    let mut out = g.clone();
+    out.children.clear();
+    for n in &g.children {
+        match n {
+            Node::El(c) if matches!(local(&c.name), "nvGrpSpPr" | "grpSpPr") => {
+                if !relations_kept(c, resolve, parts) {
+                    return None;
+                }
+                out.children.push(n.clone());
+            }
+            Node::El(c) => {
+                if let Some(kept) = keep_el(c, resolve, parts) {
+                    out.children.push(Node::El(kept));
+                }
+            }
+            other => out.children.push(other.clone()),
+        }
+    }
+    Some(out)
+}
+
+/// Whether every relationship that `e` and its descendants name can be kept, adding each to `parts` once.
+fn relations_kept(e: &El, resolve: Resolve, parts: &mut Vec<Part>) -> bool {
+    e.attrs.iter().filter(|(k, _)| k.starts_with("r:")).all(|(_, rid)| part_kept(rid, resolve, parts))
+        && e.elements().all(|c| relations_kept(c, resolve, parts))
+}
+
+fn part_kept(rid: &str, resolve: Resolve, parts: &mut Vec<Part>) -> bool {
+    if parts.iter().any(|(id, _, _)| id == rid) {
+        return true;
+    }
+    match resolve(rid) {
+        Some((kind, media)) => {
+            parts.push((rid.to_string(), kind, media));
+            true
+        }
+        None => false,
+    }
+}
+
+/// The relationship ids a kept page gets in its notes part: free ones after the part's own (`rId1` and `rId2` are the
+/// notes master and the slide). `part` is the notes part; `rels` is its relationships part as it will be written.
+pub(crate) fn renames(rels: Option<&str>, part: &str, page: &[Part], usable: impl Fn(MediaId) -> bool) -> Vec<(String, String)> {
+    let mut last = rels
+        .map(|xml| craft_opc::Rels::parse(xml.as_bytes(), part))
+        .unwrap_or_default()
+        .list
+        .iter()
+        .filter_map(|rel| rel.id.strip_prefix("rId")?.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0);
+    let mut out = vec![];
+    for (rid, _, media) in page {
+        if usable(*media) {
+            last = last.saturating_add(1);
+            out.push((rid.clone(), format!("rId{last}")));
+        }
+    }
+    out
+}
+
+/// The relationships part of a notes part as the save has it so far, or an empty one. `None` when it cannot be read.
+pub(crate) fn current_rels(patches: &std::collections::HashMap<String, Vec<u8>>, pkg: &craft_opc::Package, part: &str) -> Option<String> {
+    let rels_part = craft_opc::rels_path(part);
+    match patches.get(&rels_part).map(Vec::as_slice).or_else(|| pkg.get(&rels_part)) {
+        None => Some(EMPTY_RELATIONSHIPS.to_string()),
+        Some(bytes) => std::str::from_utf8(bytes).ok().filter(|xml| xml.contains("</Relationships>")).map(str::to_string),
+    }
+}
+
+const EMPTY_RELATIONSHIPS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#;
+
+/// Adds the relationships of a kept page to its notes part, under the ids `renames` gives. A picture is a part of the
+/// package (one part for the same bytes, however many pages and slides show it); a link is an external relationship.
+pub(crate) fn relate(
+    pkg: &craft_opc::Package,
+    patches: &mut std::collections::HashMap<String, Vec<u8>>,
+    parts: &mut Parts<'_>,
+    part: &str,
+    page: &[Part],
+    renames: &[(String, String)],
+) {
+    let rels_part = craft_opc::rels_path(part);
+    let Some(xml) = current_rels(patches, pkg, part) else { return };
+    let mut added = String::new();
+    for (rid, kind, media) in page {
+        let Some((_, new)) = renames.iter().find(|(old, _)| old == rid) else { continue };
+        let Some(item) = parts.item(*media) else { continue };
+        let (target, external) = if item.data.is_empty() {
+            let Some(link) = item.link.as_deref() else { continue };
+            (link.to_string(), true)
+        } else {
+            let Some(name) = parts.media_part(pkg, &item.name, &item.content_type, &item.data) else { continue };
+            (craft_opc::relative(part, &name), false)
+        };
+        let mode = if external { r#" TargetMode="External""# } else { "" };
+        added.push_str(&format!(r#"<Relationship Id="{new}" Type="{}{kind}" Target="{}"{mode}/>"#, craft_opc::RT_BASE, escape(&target)));
+    }
+    if !added.is_empty() {
+        patches.insert(rels_part, xml.replacen("</Relationships>", &format!("{added}</Relationships>"), 1).into_bytes());
+    }
+}
+
+/// The content type of a picture by its file name's extension, `application/octet-stream` when it has none it knows.
+pub(crate) fn picture_type(name: &str) -> &'static str {
+    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext).to_ascii_lowercase();
+    PICTURE_TYPES.iter().find(|(known, _)| *known == ext).map_or("application/octet-stream", |(_, content)| content)
+}
+
+/// The extension of a picture's content type, when it is one of [`PICTURE_TYPES`].
+pub(crate) fn picture_extension_of(content: &str) -> Option<&'static str> {
+    PICTURE_TYPES.iter().find(|(_, known)| known.eq_ignore_ascii_case(content)).map(|(ext, _)| *ext)
+}
+
+const PICTURE_TYPES: [(&str, &str); 10] = [
+    ("png", "image/png"),
+    ("jpeg", "image/jpeg"),
+    ("jpg", "image/jpeg"),
+    ("gif", "image/gif"),
+    ("bmp", "image/bmp"),
+    ("tif", "image/tiff"),
+    ("tiff", "image/tiff"),
+    ("svg", "image/svg+xml"),
+    ("emf", "image/x-emf"),
+    ("wmf", "image/x-wmf"),
+];
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 /// The page with the slide's own shapes, the number of the slide and unique shape ids. `kept` is
-/// the output of [`keep`]; `written` the notes part craft-pptx wrote for the slide.
-pub fn compose(kept: &str, written: &[u8], number: u32) -> Option<Vec<u8>> {
+/// the output of [`keep`]; `written` the notes part craft-pptx wrote for the slide. `renames` gives
+/// the new relationship id of each kept one (see [`renames`]); a shape that names any other is left out.
+pub fn compose(kept: &str, written: &[u8], number: u32, renames: &[(String, String)]) -> Option<Vec<u8>> {
     let kept = craft_drawingml::xmlx::parse(kept.as_bytes()).ok()?;
     let mut page = craft_drawingml::xmlx::parse(written).ok()?;
     let written_tree = page.child(Local("cSld"))?.child(Local("spTree"))?.clone();
@@ -73,6 +230,16 @@ pub fn compose(kept: &str, written: &[u8], number: u32) -> Option<Vec<u8>> {
     if !has_body && let Some(w) = body {
         tree.children.push(Node::El(w));
     }
+    drop_unrelated(&mut tree, renames);
+    walk_mut(&mut tree, &mut |e| {
+        for (k, v) in e.attrs.iter_mut() {
+            if k.starts_with("r:")
+                && let Some((_, new)) = renames.iter().find(|(old, _)| old == v)
+            {
+                *v = new.clone();
+            }
+        }
+    });
     // A shape keeps its number, since a connector names the shapes it joins by theirs. One that is
     // there a second time gets a free one.
     let mut taken = std::collections::HashSet::new();
@@ -113,6 +280,22 @@ pub fn compose(kept: &str, written: &[u8], number: u32) -> Option<Vec<u8>> {
     let mut out = b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n".to_vec();
     out.extend_from_slice(page.to_xml().as_bytes());
     Some(out)
+}
+
+/// Takes out each shape that names a relationship that is not in `renames`. A group loses only its members that do.
+fn drop_unrelated(e: &mut El, renames: &[(String, String)]) {
+    e.children.retain_mut(|n| match n {
+        Node::El(c) if local(&c.name) == "grpSp" => {
+            drop_unrelated(c, renames);
+            true
+        }
+        Node::El(c) => !names_unrelated(c, renames),
+        _ => true,
+    });
+}
+
+fn names_unrelated(e: &El, renames: &[(String, String)]) -> bool {
+    e.attrs.iter().any(|(k, v)| k.starts_with("r:") && !renames.iter().any(|(old, _)| old == v)) || e.elements().any(|c| names_unrelated(c, renames))
 }
 
 /// The shape craft-pptx wrote, with the properties and the name of the shape the page had.
@@ -185,7 +368,8 @@ fn has_xfrm(sppr: &El) -> bool {
     sppr.child(Local("xfrm")).is_some()
 }
 
-/// A part that needs a relationship (any `r:` attribute inside) is left out, because its part is not kept.
+/// A part that needs a relationship (any `r:` attribute inside). The shapes the page keeps relate
+/// their own (see [`relations_kept`]); the placeholders the export fills in keep none.
 fn has_rel(e: &El) -> bool {
     e.attrs.iter().any(|(k, _)| k.starts_with("r:")) || e.elements().any(has_rel)
 }
@@ -275,25 +459,75 @@ mod tests {
         }
     }
 
+    /// A resolver that keeps nothing: every relationship of the page is missing from the file.
+    fn nothing(_: &str) -> Option<(String, MediaId)> {
+        None
+    }
+
+    /// A resolver that keeps `rId9` as an image.
+    fn picture_rid9(rid: &str) -> Option<(String, MediaId)> {
+        (rid == "rId9").then(|| ("image".to_string(), MediaId(9)))
+    }
+
     #[test]
     fn keep_leaves_out_what_needs_a_relationship_and_the_text_it_is_given_by_the_model() {
         let root = craft_drawingml::xmlx::parse(PAGE.as_bytes()).expect("page");
-        let kept = keep(&root).expect("kept");
+        // The picture's relationship is missing from the file: the picture is left out.
+        let (kept, parts) = keep(&root, &mut nothing).expect("kept");
         assert!(kept.contains("type=\"sldNum\""), "slide number placeholder kept: {kept}");
-        assert!(!kept.contains("<p:pic"), "picture needs a relationship: {kept}");
+        assert!(!kept.contains("<p:pic"), "picture whose relationship is missing: {kept}");
         assert!(!kept.contains("r:embed"), "{kept}");
+        assert!(parts.is_empty(), "{parts:?}");
         assert!(!kept.contains("Words"), "the notes text belongs to the model: {kept}");
         // The body and the picture keep their own place and properties, without their text.
         assert!(kept.contains("<a:off x=\"5\" y=\"6\"/>"), "{kept}");
         assert!(kept.contains("<a:off x=\"1\" y=\"2\"/>"), "{kept}");
         assert!(kept.contains("xmlns:p="), "namespaces declared on the page: {kept}");
+        // With the relationship kept, the picture stays with its id and the part it names.
+        let (kept, parts) = keep(&root, &mut picture_rid9).expect("kept");
+        assert!(kept.contains("<p:pic") && kept.contains(r#"r:embed="rId9""#), "{kept}");
+        assert_eq!(parts, vec![("rId9".to_string(), "image".to_string(), MediaId(9))]);
+    }
+
+    #[test]
+    fn a_group_loses_only_the_member_whose_relationship_is_missing() {
+        let page = PAGE.replacen(
+            "</p:spTree>",
+            concat!(
+                r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="40" name="Group 40"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>"#,
+                r#"<p:pic><p:nvPicPr><p:cNvPr id="41" name="Lost"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>"#,
+                r#"<p:blipFill><a:blip r:embed="rId5"/></p:blipFill><p:spPr/></p:pic>"#,
+                r#"<p:sp><p:nvSpPr><p:cNvPr id="42" name="Member"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/></p:sp>"#,
+                r#"</p:grpSp></p:spTree>"#,
+            ),
+            1,
+        );
+        let root = craft_drawingml::xmlx::parse(page.as_bytes()).expect("page");
+        let (kept, parts) = keep(&root, &mut picture_rid9).expect("kept");
+        assert!(kept.contains("Group 40") && kept.contains("Member"), "the group stays with its other member: {kept}");
+        assert!(!kept.contains("Lost") && !kept.contains("rId5"), "{kept}");
+        assert_eq!(parts.len(), 1, "only the kept picture: {parts:?}");
+    }
+
+    #[test]
+    fn compose_renames_the_kept_relationships_and_drops_the_rest() {
+        let root = craft_drawingml::xmlx::parse(PAGE.as_bytes()).expect("page");
+        let (kept, _) = keep(&root, &mut picture_rid9).expect("kept");
+        let renamed = compose(&kept, WRITTEN.as_bytes(), 4, &[("rId9".into(), "rId3".into())]).expect("composed");
+        let text = String::from_utf8(renamed).expect("utf8");
+        assert!(text.contains(r#"r:embed="rId3""#) && !text.contains("rId9"), "{text}");
+        // A relationship the caller did not relate: its shape goes, so no r: id points nowhere.
+        let dropped = compose(&kept, WRITTEN.as_bytes(), 4, &[]).expect("composed");
+        let text = String::from_utf8(dropped).expect("utf8");
+        assert!(!text.contains("r:embed") && !text.contains("<p:pic"), "{text}");
+        assert!(text.contains("type=\"sldNum\""), "{text}");
     }
 
     #[test]
     fn compose_fills_the_model_text_the_slide_number_and_unique_ids() {
         let root = craft_drawingml::xmlx::parse(PAGE.as_bytes()).expect("page");
-        let kept = keep(&root).expect("kept");
-        let out = compose(&kept, WRITTEN.as_bytes(), 4).expect("composed");
+        let (kept, _) = keep(&root, &mut nothing).expect("kept");
+        let out = compose(&kept, WRITTEN.as_bytes(), 4, &[]).expect("composed");
         let text = String::from_utf8(out).expect("utf8");
         assert!(text.contains("<a:t>Fresh</a:t>"), "{text}");
         assert!(!text.contains("Words"), "{text}");
@@ -317,8 +551,8 @@ mod tests {
         let connector = r#"<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="23" name="Line"/><p:cNvCxnSpPr><a:stCxn id="21" idx="3"/><a:endCxn id="22" idx="1"/></p:cNvCxnSpPr><p:nvPr/></p:nvCxnSpPr><p:spPr/></p:cxnSp>"#;
         let more = [shape(21, "From"), shape(22, "To"), connector.to_string(), shape(21, "Copy"), "</p:spTree>".into()].concat();
         let root = craft_drawingml::xmlx::parse(PAGE.replacen("</p:spTree>", &more, 1).as_bytes()).expect("page");
-        let kept = keep(&root).expect("kept");
-        let page = craft_drawingml::xmlx::parse(&compose(&kept, WRITTEN.as_bytes(), 4).expect("composed")).expect("well formed");
+        let (kept, _) = keep(&root, &mut nothing).expect("kept");
+        let page = craft_drawingml::xmlx::parse(&compose(&kept, WRITTEN.as_bytes(), 4, &[]).expect("composed")).expect("well formed");
         let of = |name: &str| page.find_all(Local("cNvPr")).find(|e| e.attr_local("name") == Some(name)).and_then(|e| e.attr_local("id"));
         let joined = |end: &str| page.find(Local(end)).and_then(|e| e.attr_local("id"));
         assert!(of("From").is_some() && of("To").is_some());
@@ -340,8 +574,8 @@ mod tests {
                 1,
             );
         let root = craft_drawingml::xmlx::parse(page.as_bytes()).expect("page");
-        let kept = keep(&root).expect("kept");
-        let out = compose(&kept, WRITTEN.as_bytes(), 4).expect("composed");
+        let (kept, _) = keep(&root, &mut nothing).expect("kept");
+        let out = compose(&kept, WRITTEN.as_bytes(), 4, &[]).expect("composed");
         let text = String::from_utf8(out).expect("utf8");
         assert!(text.contains(r#"mc:Ignorable="x9""#), "the page still says x9 is ignorable: {text}");
         assert!(text.contains("x9:tag=\"1\""), "{text}");
